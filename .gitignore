@@ -57,3 +57,6 @@ build_log.txt
 ftp_test.txt
 deploy_ftp.ps1
 overlay/build_log.txt
+
+# 参考用第三方代码（非本项目功能，仅本地保留）
+Status-Monitor-Overlay-master/
