@@ -40,6 +40,16 @@ struct OcrRegion {
     }
 };
 
+// 翻译显示区域（HUD 译文绘制区域；默认关闭 = 顶部通栏自动高度）
+struct DisplayRegion {
+    float x = 0.0f;     // 左  0..1
+    float y = 0.0f;     // 上  0..1
+    float w = 1.0f;     // 宽  0..1
+    float h = 0.28f;    // 高  0..1
+
+    bool  enabled = false;  // false → 沿用旧的顶部通栏模式
+};
+
 struct Config {
     OcrApi        ocrApi       = OcrApi::OcrSpace;
     TranslateApi  translateApi = TranslateApi::MyMemory;
@@ -66,6 +76,9 @@ struct Config {
 
     // OCR 识别区域（默认识别最底部对话框）
     OcrRegion     ocrRegion;
+
+    // 翻译显示区域（框选 HUD 译文显示位置；默认关闭=顶部通栏）
+    DisplayRegion displayRegion;
 
     // HUD（边玩边翻译常驻顶栏）显示设置
     int           hudFontSize = 26;    // 顶栏字号（14..44）

@@ -19,6 +19,10 @@ struct Screenshot {
     // 裁剪后 jpegData/width/height 变成小图，regionX/Y/W/H 记录原图偏移。
     // 返回 true 表示确实裁剪了（false 表示区域覆盖全图、未裁剪）。
     bool regionCrop(float rx, float ry, float rw, float rh);
+
+    // 把整图归一化矩形(nx,ny,nw,nh 相对 1280x720)在当前裁剪图上涂黑（排除自己画的译文区，避免 OCR 自我循环）。
+    // 与当前裁剪区域无交集时直接返回 false，不做解码/重编码。
+    bool maskNormalizedRect(float nx, float ny, float nw, float nh);
 };
 
 namespace ScreenshotCapture {

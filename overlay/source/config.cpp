@@ -114,6 +114,18 @@ Config load() {
     if (!rh.empty()) cfg.ocrRegion.h = (float)atof(rh.c_str());
     if (!ren.empty()) cfg.ocrRegion.enabled = (ren == "1" || ren == "true" || ren == "yes");
 
+    // 翻译显示区域（归一化 0..1，相对 1280x720；默认关闭=顶部通栏）
+    std::string dx = iniGet(CONFIG_PATH, "display_x");
+    std::string dy = iniGet(CONFIG_PATH, "display_y");
+    std::string dw = iniGet(CONFIG_PATH, "display_w");
+    std::string dh = iniGet(CONFIG_PATH, "display_h");
+    std::string den = iniGet(CONFIG_PATH, "display_enabled");
+    if (!dx.empty()) cfg.displayRegion.x = (float)atof(dx.c_str());
+    if (!dy.empty()) cfg.displayRegion.y = (float)atof(dy.c_str());
+    if (!dw.empty()) cfg.displayRegion.w = (float)atof(dw.c_str());
+    if (!dh.empty()) cfg.displayRegion.h = (float)atof(dh.c_str());
+    if (!den.empty()) cfg.displayRegion.enabled = (den == "1" || den == "true" || den == "yes");
+
     // HUD 显示设置
     std::string hfs = iniGet(CONFIG_PATH, "hud_font_size");
     if (!hfs.empty()) cfg.hudFontSize = atoi(hfs.c_str());
@@ -217,6 +229,8 @@ void save(const Config& cfg) {
                 if (lkey == "ui_lang") { lines.push_back("ui_lang=" + ul + "\n"); foundUi = true; continue; }
                 if (lkey == "region_x" || lkey == "region_y" || lkey == "region_w" ||
                     lkey == "region_h" || lkey == "region_enabled") { continue; }
+                if (lkey == "display_x" || lkey == "display_y" || lkey == "display_w" ||
+                    lkey == "display_h" || lkey == "display_enabled") { continue; }
                 if (lkey == "hud_font_size" || lkey == "hud_bar_bg") { continue; }
             }
             lines.push_back(s);
@@ -256,6 +270,15 @@ void save(const Config& cfg) {
         snprintf(buf, sizeof(buf), "region_h=%.4f\n", cfg.ocrRegion.h);
         lines.push_back(buf);
         lines.push_back(std::string("region_enabled=") + (cfg.ocrRegion.enabled ? "1" : "0") + "\n");
+        snprintf(buf, sizeof(buf), "display_x=%.4f\n", cfg.displayRegion.x);
+        lines.push_back(buf);
+        snprintf(buf, sizeof(buf), "display_y=%.4f\n", cfg.displayRegion.y);
+        lines.push_back(buf);
+        snprintf(buf, sizeof(buf), "display_w=%.4f\n", cfg.displayRegion.w);
+        lines.push_back(buf);
+        snprintf(buf, sizeof(buf), "display_h=%.4f\n", cfg.displayRegion.h);
+        lines.push_back(buf);
+        lines.push_back(std::string("display_enabled=") + (cfg.displayRegion.enabled ? "1" : "0") + "\n");
         lines.push_back("hud_font_size=" + std::to_string(cfg.hudFontSize) + "\n");
         lines.push_back(std::string("hud_bar_bg=") + (cfg.hudBarBg ? "1" : "0") + "\n");
     }

@@ -1,5 +1,6 @@
 #include "screenshot.hpp"
 #include <switch.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -123,6 +124,53 @@ bool Screenshot::regionCrop(float rx, float ry, float rw, float rh) {
     width  = w;
     height = h;
     regionX = x; regionY = y; regionW = w; regionH = h;
+    return true;
+}
+
+bool Screenshot::maskNormalizedRect(float nx, float ny, float nw, float nh) {
+    if (jpegData.empty()) return false;
+
+    // 当前裁剪图对应的整图矩形（默认整图 1280x720）
+    int baseX = regionX, baseY = regionY;
+    int baseW = (regionW > 0) ? regionW : 1280;
+    int baseH = (regionH > 0) ? regionH : 720;
+
+    // 整图归一化矩形 → 裁剪图局部像素矩形
+    int lx0 = (int)(nx * 1280.0f) - baseX;
+    int ly0 = (int)(ny * 720.0f) - baseY;
+    int lx1 = (int)((nx + nw) * 1280.0f) - baseX;
+    int ly1 = (int)((ny + nh) * 720.0f) - baseY;
+
+    int imgW = 0, imgH = 0, channels = 0;
+    stbi_uc* img = stbi_load_from_memory(jpegData.data(), (int)jpegData.size(), &imgW, &imgH, &channels, 3);
+    if (!img) return false;
+
+    // 裁剪图像素 ↔ 整图像素（正常情况下 1:1，这里按比例兼容）
+    if (baseW != imgW || baseH != imgH) {
+        const double sx = (double)imgW / (double)baseW;
+        const double sy = (double)imgH / (double)baseH;
+        lx0 = (int)(lx0 * sx); lx1 = (int)(lx1 * sx);
+        ly0 = (int)(ly0 * sy); ly1 = (int)(ly1 * sy);
+    }
+    lx0 = std::max(0, lx0); ly0 = std::max(0, ly0);
+    lx1 = std::min(imgW, lx1); ly1 = std::min(imgH, ly1);
+    if (lx0 >= lx1 || ly0 >= ly1) {
+        stbi_image_free(img);
+        return false;
+    }
+
+    // 涂黑交集区域
+    const size_t rowBytes = (size_t)(lx1 - lx0) * 3;
+    for (int row = ly0; row < ly1; row++) {
+        std::memset(img + ((size_t)row * imgW + lx0) * 3, 0, rowBytes);
+    }
+
+    int len = 0;
+    stbi_uc* jpg = stbi_write_jpg_to_mem(img, imgW, imgH, 3, 70, &len);
+    stbi_image_free(img);
+    if (!jpg) return false;
+    jpegData.assign(jpg, jpg + len);
+    STBIW_FREE(jpg);
     return true;
 }
 

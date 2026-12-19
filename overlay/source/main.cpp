@@ -47,6 +47,7 @@ static std::string       g_lastAutoSourceText;
 static constexpr int     AUTO_CAPTURE_INTERVAL_FRAMES = 30; // 约 0.5 秒检查一次画面变化（原来 90 帧≈1.5 秒，太慢）
 static std::string       g_selfOverlayPath;    // 当前 .ovl 路径，用于重新拉起自己进入 --hud / --region 模式
 static u64               g_diagStartTick = 0;
+static bool              g_editDisplayRegion = false; // true: 选区编辑器编辑“翻译显示区域”；false: 编辑“OCR 识别区域”
 
 // 把运行诊断追加到 sdmc:/switch/TranslateNX_diag.txt（排查 HUD 启动/焦点/耗时用）
 static void diagLog(const char* fmt, ...) {
@@ -305,6 +306,11 @@ static void translateWorkerMain(void*) {
     }
     if (rw > 0.0f && rh > 0.0f) {
         shot.regionCrop(rx, ry, rw, rh);
+    }
+    // 自定义“翻译显示区域”若落在 OCR 裁剪范围内，会把自己显示的译文涂黑排除，避免自我循环
+    if (g_config.displayRegion.enabled) {
+        shot.maskNormalizedRect(g_config.displayRegion.x, g_config.displayRegion.y,
+                                g_config.displayRegion.w, g_config.displayRegion.h);
     }
 
     // 画面与上次上传的裁剪图完全一致 → 不再请求手机 OCR/翻译（静止对话时省掉 2~3 秒一轮的无效请求）
@@ -601,6 +607,21 @@ public:
         list->addItem(regionItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("HUD (OTOMATİK ÇEVİRİ)", "HUD (AUTO TRANSLATE)", "HUD（自动翻译顶栏）")));
+
+        // 翻译显示区域：和识别区域一样支持全屏触摸框选（--displayregion）
+        auto* displayRegionItem = new tsl::elm::ListItem(
+            L("Çeviri Gösterim Alanı", "Translation Display Region", "翻译显示区域（框选）"));
+        displayRegionItem->setValue(g_config.displayRegion.enabled
+            ? L("Açık (özel kutu)", "ON (custom box)", "开 (自定义框)")
+            : L("Kapalı (üst şerit)", "OFF (top bar)", "关 (顶部通栏)"));
+        displayRegionItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                relaunchSelf("--displayregion");
+                return true;
+            }
+            return false;
+        });
+        list->addItem(displayRegionItem);
 
         // 顶栏字体大小：← 减小 2，→ 增大 2（范围 14..44），立即写回 config.ini
         auto* fontItem = new tsl::elm::ListItem(L("Yazı Boyutu", "Font Size", "字体大小"));
@@ -1169,10 +1190,35 @@ public:
 
         const u32 fontSize = (u32)std::max(14, std::min(44, g_config.hudFontSize));
         const u16 lineGap = 6;
-        const u16 padX = 20;
-        const u16 padY = 10;
-        const size_t maxLines = 4;
-        const bool barBg = g_config.hudBarBg;
+        const u16 lineH   = (u16)(fontSize + lineGap);
+        const bool barBg  = g_config.hudBarBg;
+        const bool custom = g_config.displayRegion.enabled;
+
+        // 自定义“翻译显示区域”的像素矩形；未开启时沿用旧的顶部通栏（1280 宽）
+        s32 rx = 0, ry = 0, rw = 1280, rh = 0;
+        if (custom) {
+            rx = (s32)(g_config.displayRegion.x * 1280.0f);
+            ry = (s32)(g_config.displayRegion.y * 720.0f);
+            rw = (s32)(g_config.displayRegion.w * 1280.0f);
+            rh = (s32)(g_config.displayRegion.h * 720.0f);
+            if (rx < 0) rx = 0;
+            if (ry < 0) ry = 0;
+            if (rx > 1279) rx = 1279;
+            if (ry > 719) ry = 719;
+            if (rw < 48) rw = 48;
+            if (rh < 36) rh = 36;
+            if (rx + rw > 1280) rw = 1280 - rx;
+            if (ry + rh > 720) rh = 720 - ry;
+        }
+        const u16 padX = custom ? 16 : 20;
+        const u16 padY = custom ? 8 : 10;
+
+        size_t maxLines = 4;
+        if (custom) {
+            s32 fit = (rh - padY * 2 + lineGap) / (s32)lineH;
+            if (fit < 1) fit = 1;
+            maxLines = (size_t)std::min<s32>(fit, 8);
+        }
 
         bool error = false;
         bool translating = g_translating.load();
@@ -1191,7 +1237,7 @@ public:
 
         std::vector<std::string> lines;
         bool truncated = false;
-        const s32 maxW = 1280 - padX * 2;
+        const s32 maxW = (custom ? rw : 1280) - padX * 2;
         for (const auto& src : sourceLines) {
             auto wrapped = wrapToWidth(renderer, src, fontSize, maxW);
             for (auto& wl : wrapped) {
@@ -1209,21 +1255,30 @@ public:
             lines.back() += "...";
         }
 
-        const u16 lineH = (u16)(fontSize + lineGap);
-        const u16 barH  = (u16)(padY * 2 + lines.size() * lineH - lineGap);
-        if (barBg) {
-            // Color 通道是 4bit：11/15 ≈ 73% 不透明的黑底
-            renderer->drawRect(0, 0, 1280, barH, tsl::Color(0, 0, 0, 11));
+        s32 textX, textY;
+        if (custom) {
+            if (barBg) {
+                // Color 通道是 4bit：11/15 ≈ 73% 不透明的黑底，铺满整个自定义显示区域
+                renderer->drawRect(rx, ry, rw, rh, tsl::Color(0, 0, 0, 11));
+            }
+            textX = rx + padX;
+            textY = ry + padY;
+        } else {
+            const u16 barH = (u16)(padY * 2 + lines.size() * lineH - lineGap);
+            if (barBg) {
+                renderer->drawRect(0, 0, 1280, barH, tsl::Color(0, 0, 0, 11));
+            }
+            textX = padX;
+            textY = padY;
         }
-        u16 y = padY;
         for (const auto& line : lines) {
             if (!barBg) {
                 // 关掉黑框时先画一层黑色投影，保证亮色画面上仍清晰可读
-                renderer->drawString(line, false, padX + 2, y + fontSize - 3, fontSize, tsl::Color(0, 0, 0, 15));
+                renderer->drawString(line, false, textX + 2, textY + (s32)fontSize - 3, fontSize, tsl::Color(0, 0, 0, 15));
             }
-            renderer->drawString(line, false, padX, y + fontSize - 5, fontSize,
+            renderer->drawString(line, false, textX, textY + (s32)fontSize - 5, fontSize,
                                  error ? tsl::Color(255, 120, 120, 255) : tsl::Color(255, 255, 255, 255));
-            y += lineH;
+            textY += lineH;
         }
     }
 
@@ -1413,7 +1468,7 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.3.0");
+            "by SertAy - 1.4.0");
 
         auto* list = new tsl::elm::List();
 
@@ -1484,8 +1539,9 @@ public:
 class RegionEditorGui : public tsl::Gui {
     enum DragMode { DRAG_NONE = 0, DRAG_LT, DRAG_RT, DRAG_LB, DRAG_RB, DRAG_MOVE, DRAG_NEW };
 
-    OcrRegion m_region;          // 编辑中的副本（归一化 0..1，相对 1280x720）
-    bool      m_enabled = false; // 局部识别开关
+    float     m_x = 0.0f, m_y = 0.0f, m_w = 1.0f, m_h = 1.0f; // 编辑中的归一化选区
+    bool      m_enabled = false; // 开关（OCR: 局部识别；显示区域: 自定义显示区域）
+    bool      m_isDisplay = false; // 编辑目标：true=翻译显示区域 false=OCR识别区域
     size_t    m_oldBgAlpha = 0;
 
     int   m_drag = DRAG_NONE;
@@ -1496,10 +1552,10 @@ class RegionEditorGui : public tsl::Gui {
     static constexpr float MIN_SIZE = 48.0f; // 选区最小像素尺寸
 
     void getPx(float& x, float& y, float& w, float& h) const {
-        x = m_region.x * 1280.0f;
-        y = m_region.y * 720.0f;
-        w = m_region.w * 1280.0f;
-        h = m_region.h * 720.0f;
+        x = m_x * 1280.0f;
+        y = m_y * 720.0f;
+        w = m_w * 1280.0f;
+        h = m_h * 720.0f;
     }
 
     // 以像素坐标写回归一化选区，并夹在 1280x720 屏幕内。
@@ -1512,18 +1568,36 @@ class RegionEditorGui : public tsl::Gui {
         if (y < 0.0f) y = 0.0f;
         if (x + w > 1280.0f) x = 1280.0f - w;
         if (y + h > 720.0f)  y = 720.0f - h;
-        m_region.x = x / 1280.0f;
-        m_region.y = y / 720.0f;
-        m_region.w = w / 1280.0f;
-        m_region.h = h / 720.0f;
+        m_x = x / 1280.0f;
+        m_y = y / 720.0f;
+        m_w = w / 1280.0f;
+        m_h = h / 720.0f;
+    }
+
+    // 把当前编辑结果写回对应配置并存盘
+    void commitToConfig() {
+        if (m_isDisplay) {
+            g_config.displayRegion.x = m_x;
+            g_config.displayRegion.y = m_y;
+            g_config.displayRegion.w = m_w;
+            g_config.displayRegion.h = m_h;
+            g_config.displayRegion.enabled = m_enabled;
+        } else {
+            g_config.ocrRegion.x = m_x;
+            g_config.ocrRegion.y = m_y;
+            g_config.ocrRegion.w = m_w;
+            g_config.ocrRegion.h = m_h;
+            g_config.ocrRegion.enabled = m_enabled;
+        }
+        ConfigManager::save(g_config);
     }
 
     void drawOverlay(tsl::gfx::Renderer* r) {
         r->clearScreen();
-        const s32 x = (s32)(m_region.x * 1280.0f);
-        const s32 y = (s32)(m_region.y * 720.0f);
-        const s32 w = (s32)(m_region.w * 1280.0f);
-        const s32 h = (s32)(m_region.h * 720.0f);
+        const s32 x = (s32)(m_x * 1280.0f);
+        const s32 y = (s32)(m_y * 720.0f);
+        const s32 w = (s32)(m_w * 1280.0f);
+        const s32 h = (s32)(m_h * 720.0f);
 
         // 选区外压暗（MoeTranslate CropView 风格）
         const tsl::Color shade(0, 0, 0, 140);
@@ -1542,33 +1616,61 @@ class RegionEditorGui : public tsl::Gui {
         r->drawRect(x - 3, y + h - 3, hl, 6, hc);          r->drawRect(x - 3, y + h - hl + 3, 6, hl, hc);
         r->drawRect(x + w - hl + 3, y + h - 3, hl, 6, hc); r->drawRect(x + w - 3, y + h - hl + 3, 6, hl, hc);
 
-        // 顶部说明条
+        // 顶部说明条（按当前编辑对象区分：OCR 识别区域 / 翻译显示区域）
         r->drawRect(0, 0, 1280, 52, tsl::Color(0, 0, 0, 200));
-        r->drawString(L("触摸拖动框选识别区域：框内移动 / 四角缩放 / 空白处重新拉框",
-                        "Touch to select region: drag inside to move, corners to resize, empty area to redraw",
-                        "触摸拖动框选识别区域：框内移动 / 四角缩放 / 空白处重新拉框").c_str(),
-                      false, 16, 34, 22, tsl::Color(255, 255, 255, 255));
+        if (m_isDisplay) {
+            r->drawString(L("触摸拖动框选翻译显示区域：框内移动 / 四角缩放 / 空白处重新拉框",
+                            "Touch to select translation display region: drag to move, corners to resize, empty area to redraw",
+                            "触摸拖动框选翻译显示区域：框内移动 / 四角缩放 / 空白处重新拉框").c_str(),
+                          false, 16, 34, 22, tsl::Color(255, 255, 255, 255));
+        } else {
+            r->drawString(L("触摸拖动框选识别区域：框内移动 / 四角缩放 / 空白处重新拉框",
+                            "Touch to select region: drag inside to move, corners to resize, empty area to redraw",
+                            "触摸拖动框选识别区域：框内移动 / 四角缩放 / 空白处重新拉框").c_str(),
+                          false, 16, 34, 22, tsl::Color(255, 255, 255, 255));
+        }
 
         // 底部状态条
         r->drawRect(0, 720 - 70, 1280, 70, tsl::Color(0, 0, 0, 200));
-        const std::string status = m_enabled
-            ? L("局部识别: 开", "Region OCR: ON", "局部识别: 开")
-            : L("局部识别: 关 (全屏)", "Region OCR: OFF (full)", "局部识别: 关 (全屏)");
+        const std::string status = m_isDisplay
+            ? (m_enabled ? L("显示区域: 开 (自定义框)", "Display region: ON (custom box)", "显示区域: 开 (自定义框)")
+                         : L("显示区域: 关 (顶部通栏)", "Display region: OFF (top bar)", "显示区域: 关 (顶部通栏)"))
+            : (m_enabled ? L("局部识别: 开", "Region OCR: ON", "局部识别: 开")
+                         : L("局部识别: 关 (全屏)", "Region OCR: OFF (full)", "局部识别: 关 (全屏)"));
         char info[256];
         snprintf(info, sizeof(info), "%s   X:%d Y:%d W:%d H:%d", status.c_str(), x, y, w, h);
         r->drawString(info, false, 16, 720 - 42, 22, tsl::Color(0, 255, 120, 255));
-        r->drawString(L("[A] 保存并启用    [B] 返回    [-] 开/关局部识别    （ZL/ZR 宽  X/Y 高  方向键/摇杆 移动）",
-                        "[A] Save & enable    [B] Back    [-] Toggle region OCR    (ZL/ZR width, X/Y height, D-pad/stick move)",
-                        "[A] 保存并启用    [B] 返回    [-] 开/关局部识别    （ZL/ZR 宽  X/Y 高  方向键/摇杆 移动）").c_str(),
-                      false, 16, 720 - 12, 20, tsl::Color(200, 200, 200, 255));
+        if (m_isDisplay) {
+            r->drawString(L("[A] 保存并启用    [B] 取消    [-] 开/关自定义显示区域    （ZL/ZR 宽  X/Y 高  方向键/摇杆 移动）",
+                            "[A] Save & enable    [B] Cancel    [-] Toggle custom display region    (ZL/ZR width, X/Y height, D-pad/stick move)",
+                            "[A] 保存并启用    [B] 取消    [-] 开/关自定义显示区域    （ZL/ZR 宽  X/Y 高  方向键/摇杆 移动）").c_str(),
+                          false, 16, 720 - 12, 20, tsl::Color(200, 200, 200, 255));
+        } else {
+            r->drawString(L("[A] 保存并启用    [B] 返回    [-] 开/关局部识别    （ZL/ZR 宽  X/Y 高  方向键/摇杆 移动）",
+                            "[A] Save & enable    [B] Back    [-] Toggle region OCR    (ZL/ZR width, X/Y height, D-pad/stick move)",
+                            "[A] 保存并启用    [B] 返回    [-] 开/关局部识别    （ZL/ZR 宽  X/Y 高  方向键/摇杆 移动）").c_str(),
+                          false, 16, 720 - 12, 20, tsl::Color(200, 200, 200, 255));
+        }
     }
 
 public:
     RegionEditorGui() {
         m_oldBgAlpha = tsl::defaultBackgroundAlpha;
         tsl::defaultBackgroundAlpha = 0; // 透明画布：游戏画面仍可见
-        m_region = g_config.ocrRegion;
-        m_enabled = m_region.enabled;
+        m_isDisplay = g_editDisplayRegion;
+        if (m_isDisplay) {
+            m_x = g_config.displayRegion.x;
+            m_y = g_config.displayRegion.y;
+            m_w = g_config.displayRegion.w;
+            m_h = g_config.displayRegion.h;
+            m_enabled = g_config.displayRegion.enabled;
+        } else {
+            m_x = g_config.ocrRegion.x;
+            m_y = g_config.ocrRegion.y;
+            m_w = g_config.ocrRegion.w;
+            m_h = g_config.ocrRegion.h;
+            m_enabled = g_config.ocrRegion.enabled;
+        }
     }
 
     ~RegionEditorGui() {
@@ -1584,11 +1686,10 @@ public:
     }
 
     bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touch, HidAnalogStickState lstick, HidAnalogStickState) override {
-        // A 保存并启用局部识别；B 不保存返回；- 切换局部识别开关
+        // A 保存并启用当前编辑的区域；B 不保存返回；- 切换开关
         if (keysDown & HidNpadButton_A) {
-            m_region.enabled = true;
-            g_config.ocrRegion = m_region;
-            ConfigManager::save(g_config);
+            m_enabled = true;
+            commitToConfig();
             tsl::Overlay::get()->close();
             return true;
         }
@@ -1598,9 +1699,7 @@ public:
         }
         if (keysDown & HidNpadButton_Minus) {
             m_enabled = !m_enabled;
-            m_region.enabled = m_enabled;
-            g_config.ocrRegion = m_region;
-            ConfigManager::save(g_config);
+            commitToConfig();
             return true;
         }
 
@@ -1779,17 +1878,18 @@ int main(int argc, char **argv) {
     g_diagStartTick = svcGetSystemTick();
     g_selfOverlayPath = resolveSelfOverlayPath(argc, argv);
 
-    bool hudMode = false, regionMode = false;
+    bool hudMode = false, regionMode = false, displayRegionMode = false;
     for (int i = 0; i < argc; i++) {
         if (!argv[i]) continue;
         if (strcmp(argv[i], "--hud") == 0) hudMode = true;
         else if (strcmp(argv[i], "--region") == 0) regionMode = true;
+        else if (strcmp(argv[i], "--displayregion") == 0) displayRegionMode = true;
     }
 
     // 启动诊断：每次启动覆盖写 diag 文件，记录模式与参数（便于确认 --hud / 快捷键启动是否生效）
     if (FILE* df = fopen("sdmc:/switch/TranslateNX_diag.txt", "w")) {
-        fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d self=%s\n",
-                argc, (int)hudMode, (int)regionMode, g_selfOverlayPath.c_str());
+        fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d display=%d self=%s\n",
+                argc, (int)hudMode, (int)regionMode, (int)displayRegionMode, g_selfOverlayPath.c_str());
         for (int i = 0; i < argc && i < 12; i++) {
             fprintf(df, "argv[%d]=%s\n", i, argv[i] ? argv[i] : "(null)");
         }
@@ -1797,14 +1897,17 @@ int main(int argc, char **argv) {
     }
     diagLog("main entered");
 
-    if (hudMode || regionMode) {
+    if (hudMode || regionMode || displayRegionMode) {
         // 全屏透明画布：顶部译文条 / 选区框覆盖整个 1280x720 游戏画面（默认画布只有 448x720 侧栏）
         ult::DefaultFramebufferWidth = 1280;
         ult::DefaultFramebufferHeight = 720;
         // 关掉 libtesla 内置的「按 B = 返回/关闭 overlay」逻辑（tesla.hpp 中 overrideBackButton 分支）：
         // HUD 模式里 B 交给游戏，区域编辑模式里 B 只由 RegionEditorGui 自己处理。
         tsl::overrideBackButton = true;
-        if (regionMode) return tsl::loop<RegionEditorOverlay>(argc, argv);
+        if (regionMode || displayRegionMode) {
+            g_editDisplayRegion = displayRegionMode;
+            return tsl::loop<RegionEditorOverlay>(argc, argv);
+        }
         return tsl::loop<HudOverlay>(argc, argv);
     }
 
