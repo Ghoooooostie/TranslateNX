@@ -60,3 +60,21 @@ overlay/build_log.txt
 
 # 参考用第三方代码（非本项目功能，仅本地保留）
 Status-Monitor-Overlay-master/
+
+# 本地调试临时文件 / 历史调试产物 / 参考目录（不入库）
+$null
+_*
+exefs_fixed.nsp
+debug/
+output/
+docs/
+test/
+switch/
+sysmodule/
+screenshots/
+FtpAutoBack/
+NX-Activity-Log-master/
+sys-clk/
+sys-tune/
+.workbuddy/
+.codebuddy/memory/
