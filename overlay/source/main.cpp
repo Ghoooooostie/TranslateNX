@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <cctype>
 #include <switch.h>
 
 // ─── Global durum ─────────────────────────────────────────────────────────
@@ -520,29 +521,207 @@ public:
 // ═══════════════════════════════════════════════════════════════════════════
 class HelpGui;
 
-// 给设置页文本项绑定“按 A 弹系统键盘编辑”：修改 field 后立刻存盘并刷新显示。
+static void returnToFreshSettings(); // 定义在 SettingsGui 之后（swapTo<SettingsGui> 需完整类型）
+
+// ─── overlay 内自绘屏幕键盘 ────────────────────────────────────────────────
+// Tesla overlay 进程是 AppletType_None，无法拉起 swkbd 系统软键盘（swkbdShow 直接失败），
+// 所以在 overlay 画布内自绘一个字符键盘，用方向键/摇杆移动 + A 输入，编辑设置里的文本项。
+class TextEditGui : public tsl::Gui {
+    static constexpr int ROWS = 5;
+    static constexpr int COLS = 10;
+    static constexpr int ACTION_COUNT = 5; // Shift / Del / Space / OK / Cancel
+    static constexpr int ACTION_ROW = ROWS;
+
+    static const char* rowChars(int r) {
+        static const char* rows[ROWS] = {
+            "1234567890",
+            "qwertyuiop",
+            "asdfghjkl-",
+            "zxcvbnm._:",
+            "/@+=?&%#~*",
+        };
+        return rows[r];
+    }
+
+    std::string* m_field = nullptr;
+    std::string  m_text;
+    std::string  m_title;
+    bool         m_secret = false;
+    bool         m_shift = false;
+    int          m_row = 0;
+    int          m_col = 0;
+
+    void saveAndClose() {
+        {
+            std::lock_guard<std::mutex> lk(g_resultMutex);
+            *m_field = m_text;
+        }
+        ConfigManager::save(g_config);
+        returnToFreshSettings(); // 弹掉键盘和旧设置页，回到刷新后的设置页
+    }
+
+    void drawCell(tsl::gfx::Renderer* r, s32 cx, s32 cy, s32 cw, s32 ch,
+                  const std::string& label, bool selected, u32 fontSize) {
+        if (selected) r->drawRect(cx + 1, cy + 1, cw - 2, ch - 2, tsl::Color(4, 13, 12, 15));
+        else          r->drawRect(cx + 1, cy + 1, cw - 2, ch - 2, tsl::Color(1, 2, 3, 13));
+        const auto dim = r->getTextDimensions(label, false, fontSize);
+        const s32 tx = cx + (cw - dim.first) / 2;
+        const s32 ty = cy + ch / 2 + (s32)fontSize / 2 - 3;
+        r->drawString(label, false, tx, ty, fontSize,
+                      selected ? tsl::Color(15, 15, 15, 15) : tsl::Color(13, 13, 13, 15));
+    }
+
+    void drawKeyboard(tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 h) {
+        // ── 文本预览：按宽度换行，只显示最后两行（光标在末尾）──
+        const s32 prevH = 82;
+        r->drawRect(x + 6, y + 4, w - 12, prevH - 8, tsl::Color(1, 3, 4, 13));
+
+        std::vector<std::string> lines;
+        std::string cur;
+        s32 curW = 0;
+        const s32 maxW = w - 32;
+        for (size_t i = 0; i < m_text.size(); ) {
+            unsigned char fb = (unsigned char)m_text[i];
+            size_t len = 1;
+            if ((fb & 0xF0) == 0xE0) len = 3;
+            else if ((fb & 0xE0) == 0xC0) len = 2;
+            else if ((fb & 0xF8) == 0xF0) len = 4;
+            if (i + len > m_text.size()) len = m_text.size() - i;
+            std::string ch = m_text.substr(i, len);
+            const s32 cw = r->getTextDimensions(ch, false, 18).first;
+            if (!cur.empty() && curW + cw > maxW) {
+                lines.push_back(cur);
+                cur.clear();
+                curW = 0;
+            }
+            cur += ch;
+            curW += cw;
+            i += len;
+        }
+        if (!cur.empty() || lines.empty()) lines.push_back(cur);
+
+        const size_t first = lines.size() > 2 ? lines.size() - 2 : 0;
+        s32 ly = y + 10;
+        s32 lastW = 0;
+        for (size_t i = first; i < lines.size(); ++i) {
+            r->drawString(lines[i], false, x + 16, ly + 18, 18, tsl::Color(15, 15, 15, 15));
+            lastW = r->getTextDimensions(lines[i], false, 18).first;
+            ly += 25;
+        }
+        // 末尾光标竖线
+        r->drawRect(x + 16 + lastW + 2, ly - 11, 2, 18, tsl::Color(4, 13, 12, 15));
+        if (m_secret) {
+            r->drawString("KEY", false, x + w - 44, y + 18, 14, tsl::Color(6, 8, 8, 15));
+        }
+
+        // ── 字符网格 10×5 ──
+        const s32 gx = x + 6, gy = y + prevH + 4, gw = w - 12;
+        const s32 actH = 40;
+        const s32 gridH = h - prevH - 4 - actH - 8;
+        const s32 cellW = gw / COLS;
+        const s32 cellH = gridH / ROWS;
+        for (int row = 0; row < ROWS; row++) {
+            for (int col = 0; col < COLS; col++) {
+                char ch = rowChars(row)[col];
+                if (m_shift && ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+                std::string label(1, ch);
+                drawCell(r, gx + col * cellW, gy + row * cellH, cellW, cellH, label,
+                         m_row == row && m_col == col, 22);
+            }
+        }
+
+        // ── 底部动作行：Shift / Del / Space / OK / Cancel ──
+        const s32 ay = gy + cellH * ROWS + 4;
+        const s32 aw = gw / ACTION_COUNT;
+        std::string acts[ACTION_COUNT] = {
+            m_shift ? "SHIFT" : L("Shift", "Shift", "大写"),
+            L("删除", "Del", "删除"),
+            L("空格", "Space", "空格"),
+            L("完成", "OK", "完成"),
+            L("取消", "Cancel", "取消"),
+        };
+        for (int i = 0; i < ACTION_COUNT; i++) {
+            drawCell(r, gx + i * aw, ay, aw, actH, acts[i], m_row == ACTION_ROW && m_col == i, 16);
+        }
+    }
+
+public:
+    TextEditGui(std::string* field, const std::string& title, bool secret)
+        : m_field(field), m_title(title), m_secret(secret) {
+        if (field) m_text = *field;
+    }
+
+    tsl::elm::Element* createUI() override {
+        auto* frame = new tsl::elm::OverlayFrame(m_title.c_str(),
+            L("[A] 输入  [X] 删除  [Y] 空格  [+] 完成  [B] 取消",
+              "[A] Type  [X] Delete  [Y] Space  [+] Done  [B] Cancel",
+              "[A] 输入  [X] 删除  [Y] 空格  [+] 完成  [B] 取消"));
+        auto* drawer = new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 h) {
+            this->drawKeyboard(r, x, y, w, h);
+        });
+        frame->setContent(drawer);
+        return frame;
+    }
+
+    bool handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        const int cols = (m_row == ACTION_ROW) ? ACTION_COUNT : COLS;
+
+        if (keysDown & HidNpadButton_Up) {
+            if (m_row > 0) {
+                --m_row;
+                if (m_col >= ((m_row == ACTION_ROW) ? ACTION_COUNT : COLS)) {
+                    m_col = ((m_row == ACTION_ROW) ? ACTION_COUNT : COLS) - 1;
+                }
+            }
+            return true;
+        }
+        if (keysDown & HidNpadButton_Down) {
+            if (m_row < ACTION_ROW) {
+                ++m_row;
+                if (m_col >= ((m_row == ACTION_ROW) ? ACTION_COUNT : COLS)) {
+                    m_col = ((m_row == ACTION_ROW) ? ACTION_COUNT : COLS) - 1;
+                }
+            }
+            return true;
+        }
+        if (keysDown & HidNpadButton_Left)  { m_col = (m_col + cols - 1) % cols; return true; }
+        if (keysDown & HidNpadButton_Right) { m_col = (m_col + 1) % cols; return true; }
+
+        // 快捷：X 删除、Y 空格、+ 完成、B 取消
+        if (keysDown & HidNpadButton_X) {
+            if (!m_text.empty()) m_text.pop_back();
+            return true;
+        }
+        if (keysDown & HidNpadButton_Y) { m_text.push_back(' '); return true; }
+        if (keysDown & HidNpadButton_Plus) { saveAndClose(); return true; }
+        if (keysDown & HidNpadButton_B) { tsl::goBack(); return true; }
+
+        if (keysDown & HidNpadButton_A) {
+            if (m_row == ACTION_ROW) {
+                switch (m_col) {
+                    case 0: m_shift = !m_shift; break;
+                    case 1: if (!m_text.empty()) m_text.pop_back(); break;
+                    case 2: m_text.push_back(' '); break;
+                    case 3: saveAndClose(); break;
+                    default: tsl::goBack(); break;
+                }
+            } else {
+                char ch = rowChars(m_row)[m_col];
+                if (m_shift && ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+                m_text.push_back(ch);
+            }
+            return true;
+        }
+        return false;
+    }
+};
+
+// 给设置页文本项绑定：按 A 打开 overlay 内自绘屏幕键盘编辑 field，完成后存盘并回到刷新后的设置页。
 // secret=true：只显示 已设置/未设置（API Key）；否则直接显示内容（Base URL / 模型名）。
 static void bindEditableTextItem(tsl::elm::ListItem* item, std::string* field, const char* title, bool secret) {
-    item->setClickListener([item, field, title, secret](u64 keys) -> bool {
+    item->setClickListener([field, title, secret](u64 keys) -> bool {
         if (!(keys & HidNpadButton_A)) return false;
-        std::string value;
-        {
-            std::lock_guard<std::mutex> lk(g_resultMutex); // 仅用于避免与后台翻译并发改配置的读写竞争
-            value = *field;
-        }
-        if (ConfigManager::promptKeyboard(title, value)) {
-            {
-                std::lock_guard<std::mutex> lk(g_resultMutex);
-                *field = value;
-            }
-            ConfigManager::save(g_config);
-            if (secret) {
-                item->setValue(value.empty() ? L("Pasif", "None", "未设置") : L("Aktif", "Set", "已设置"));
-                item->setValueColor(value.empty() ? tsl::Color(15, 0, 0, 15) : tsl::Color(0, 15, 0, 15));
-            } else {
-                item->setValue(value.empty() ? L("Boş", "Empty", "空") : value);
-            }
-        }
+        tsl::changeTo<TextEditGui>(field, std::string(title), secret);
         return true;
     });
 }
@@ -726,18 +905,7 @@ public:
 
         auto* moeUrlItem = new tsl::elm::ListItem(L("MoeTranslate 手机地址", "MoeTranslate Phone URL", "MoeTranslate 手机地址"));
         moeUrlItem->setValue(g_config.moeOcrBaseUrl.empty() ? L("未设置", "Not set", "未设置") : g_config.moeOcrBaseUrl);
-        moeUrlItem->setClickListener([](u64 keys) -> bool {
-            if (keys & HidNpadButton_A) {
-                std::string value = g_config.moeOcrBaseUrl;
-                if (ConfigManager::promptKeyboard("MoeTranslate URL", value)) {
-                    g_config.moeOcrBaseUrl = value;
-                    ConfigManager::save(g_config);
-                    reloadOverlay();
-                }
-                return true;
-            }
-            return false;
-        });
+        bindEditableTextItem(moeUrlItem, &g_config.moeOcrBaseUrl, "MoeTranslate URL", false);
         list->addItem(moeUrlItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("ÇEVİRİ API ANAHTARLARI", "TRANSLATE API KEYS", "翻译 API 密钥")));
@@ -798,6 +966,11 @@ public:
         return frame;
     }
 };
+
+// 自绘键盘完成后：弹掉键盘 + 旧设置页（2 层），压入按最新配置重建的设置页
+static void returnToFreshSettings() {
+    tsl::swapTo<SettingsGui>(SwapDepth(2));
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // DÜZ METİN VE KAYDIRMA (SCROLL) SİSTEMİ
@@ -1546,7 +1719,7 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.5.0");
+            "by SertAy - 1.5.1");
 
         auto* list = new tsl::elm::List();
 
