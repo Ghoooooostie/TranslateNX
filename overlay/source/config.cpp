@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include <switch.h>
+#include <switch/applets/swkbd.h>
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
@@ -24,6 +25,8 @@ static std::string iniGet(const char* path, const char* key) {
         if (lkey != k) continue;
         std::string val(eq + 1);
         while (!val.empty() && (val.back() == '\n' || val.back() == '\r' || val.back() == ' ')) val.pop_back();
+        // trim 前导 = （防止 config.ini 手误写成 key==value）
+        while (!val.empty() && val.front() == '=') val.erase(val.begin());
         fclose(f);
         return val;
     }
@@ -48,6 +51,7 @@ Config load() {
             fprintf(f, "ui_lang=en\n");
             fprintf(f, "ocr_api_key=\n");
             fprintf(f, "vision_api_key=\n");
+            fprintf(f, "moe_ocr_base_url=\n");
             fprintf(f, "deepl_api_key=\n");
             fprintf(f, "google_trans_api_key=\n");
             fclose(f);
@@ -60,6 +64,7 @@ Config load() {
     std::string ocrStr = iniGet(CONFIG_PATH, "ocr_api");
     if (ocrStr == "vision") cfg.ocrApi = OcrApi::GoogleVision;
     else if (ocrStr == "openai") cfg.ocrApi = OcrApi::OpenAiVision;
+    else if (ocrStr == "moe") cfg.ocrApi = OcrApi::MoeTranslate;
     else cfg.ocrApi = OcrApi::OcrSpace;
 
     std::string transStr = iniGet(CONFIG_PATH, "translate_api");
@@ -78,6 +83,7 @@ Config load() {
     
     cfg.ocrApiKey        = iniGet(CONFIG_PATH, "ocr_api_key");
     cfg.visionApiKey     = iniGet(CONFIG_PATH, "vision_api_key");
+    cfg.moeOcrBaseUrl    = iniGet(CONFIG_PATH, "moe_ocr_base_url");
     cfg.openaiVisionApiKey  = iniGet(CONFIG_PATH, "openai_vision_api_key");
     cfg.openaiVisionBaseUrl = iniGet(CONFIG_PATH, "openai_vision_base_url");
     cfg.openaiModel         = iniGet(CONFIG_PATH, "openai_model");
@@ -108,6 +114,14 @@ Config load() {
     if (!rh.empty()) cfg.ocrRegion.h = (float)atof(rh.c_str());
     if (!ren.empty()) cfg.ocrRegion.enabled = (ren == "1" || ren == "true" || ren == "yes");
 
+    // HUD 显示设置
+    std::string hfs = iniGet(CONFIG_PATH, "hud_font_size");
+    if (!hfs.empty()) cfg.hudFontSize = atoi(hfs.c_str());
+    if (cfg.hudFontSize < 14) cfg.hudFontSize = 14;
+    if (cfg.hudFontSize > 44) cfg.hudFontSize = 44;
+    std::string hbg = iniGet(CONFIG_PATH, "hud_bar_bg");
+    if (!hbg.empty()) cfg.hudBarBg = !(hbg == "0" || hbg == "false" || hbg == "no");
+
     if (cfg.srcLang.empty()) cfg.srcLang = "en";
     if (cfg.dstLang.empty()) cfg.dstLang = "tr";
     if (cfg.uiLang.empty())  cfg.uiLang = "en";
@@ -117,6 +131,22 @@ Config load() {
     for (auto & c: cfg.uiLang) c = toupper((unsigned char)c);
     
     return cfg;
+}
+
+bool promptKeyboard(const char* title, std::string& out) {
+    SwkbdConfig keyboard;
+    if (R_FAILED(swkbdCreate(&keyboard, 0))) return false;
+    swkbdConfigMakePresetDefault(&keyboard);
+    swkbdConfigSetHeaderText(&keyboard, title);
+    swkbdConfigSetInitialText(&keyboard, out.c_str());
+
+    char buffer[512] = {};
+    Result rc = swkbdShow(&keyboard, buffer, sizeof(buffer));
+    swkbdClose(&keyboard);
+    if (R_FAILED(rc)) return false;
+
+    out = buffer;
+    return true;
 }
 
 void save(const Config& cfg) {
@@ -129,15 +159,12 @@ void save(const Config& cfg) {
     bool foundOaiKey = false, foundOaiUrl = false, foundOaiModel = false, foundOaiTransModel = false;
     bool foundOaiVisionKey = false, foundOaiVisionUrl = false, foundOaiTransKey = false, foundOaiTransUrl = false;
     bool foundDeeplKey = false, foundGoogleTransKey = false, foundOcrKey = false, foundVisionKey = false;
-    bool foundRegion = false;
+    bool foundMoeOcrUrl = false;
 
-    // 兼容旧配置：保留旧 key 原值
-    std::string legacyKey = iniGet(CONFIG_PATH, "openai_api_key");
-    std::string legacyUrl = iniGet(CONFIG_PATH, "openai_base_url");
-    
     const char* ocrStr = "ocrspace";
     if (cfg.ocrApi == OcrApi::GoogleVision) ocrStr = "vision";
     else if (cfg.ocrApi == OcrApi::OpenAiVision) ocrStr = "openai";
+    else if (cfg.ocrApi == OcrApi::MoeTranslate) ocrStr = "moe";
 
     const char* transStr = "mymemory";
     if (cfg.translateApi == TranslateApi::DeepL) transStr = "deepl";
@@ -159,8 +186,20 @@ void save(const Config& cfg) {
                 std::string ul = cfg.uiLang;  for(auto& c:ul) c=tolower((unsigned char)c);
                 
                 if (lkey == "ocr_api") { lines.push_back("ocr_api=" + std::string(ocrStr) + "\n"); foundOcrApi = true; continue; }
-                if (lkey == "openai_api_key") { lines.push_back("openai_api_key=" + legacyKey + "\n"); foundOaiKey = true; continue; }
-                if (lkey == "openai_base_url") { lines.push_back("openai_base_url=" + legacyUrl + "\n"); foundOaiUrl = true; continue; }
+                // 旧 key 迁移：openai_api_key → openai_vision_api_key + openai_trans_api_key（跳过旧行）
+                if (lkey == "openai_api_key") {
+                    if (!foundOaiVisionKey) { lines.push_back("openai_vision_api_key=" + cfg.openaiVisionApiKey + "\n"); foundOaiVisionKey = true; }
+                    if (!foundOaiTransKey)   { lines.push_back("openai_trans_api_key=" + cfg.openaiTransApiKey + "\n"); foundOaiTransKey = true; }
+                    foundOaiKey = true;
+                    continue;
+                }
+                // 旧 key 迁移：openai_base_url → openai_vision_base_url + openai_trans_base_url（跳过旧行）
+                if (lkey == "openai_base_url") {
+                    if (!foundOaiVisionUrl) { lines.push_back("openai_vision_base_url=" + cfg.openaiVisionBaseUrl + "\n"); foundOaiVisionUrl = true; }
+                    if (!foundOaiTransUrl)   { lines.push_back("openai_trans_base_url=" + cfg.openaiTransBaseUrl + "\n"); foundOaiTransUrl = true; }
+                    foundOaiUrl = true;
+                    continue;
+                }
                 if (lkey == "openai_vision_api_key") { lines.push_back("openai_vision_api_key=" + cfg.openaiVisionApiKey + "\n"); foundOaiVisionKey = true; continue; }
                 if (lkey == "openai_vision_base_url") { lines.push_back("openai_vision_base_url=" + cfg.openaiVisionBaseUrl + "\n"); foundOaiVisionUrl = true; continue; }
                 if (lkey == "openai_trans_api_key") { lines.push_back("openai_trans_api_key=" + cfg.openaiTransApiKey + "\n"); foundOaiTransKey = true; continue; }
@@ -171,12 +210,14 @@ void save(const Config& cfg) {
                 if (lkey == "google_trans_api_key") { lines.push_back("google_trans_api_key=" + cfg.googleTransApiKey + "\n"); foundGoogleTransKey = true; continue; }
                 if (lkey == "ocr_api_key") { lines.push_back("ocr_api_key=" + cfg.ocrApiKey + "\n"); foundOcrKey = true; continue; }
                 if (lkey == "vision_api_key") { lines.push_back("vision_api_key=" + cfg.visionApiKey + "\n"); foundVisionKey = true; continue; }
+                if (lkey == "moe_ocr_base_url") { lines.push_back("moe_ocr_base_url=" + cfg.moeOcrBaseUrl + "\n"); foundMoeOcrUrl = true; continue; }
                 if (lkey == "translate_api") { lines.push_back("translate_api=" + std::string(transStr) + "\n"); foundTransApi = true; continue; }
                 if (lkey == "src_lang" || lkey == "source_lang") { lines.push_back("src_lang=" + sl + "\n"); foundSrc = true; continue; }
                 if (lkey == "dst_lang" || lkey == "target_lang") { lines.push_back("dst_lang=" + dl + "\n"); foundDst = true; continue; }
                 if (lkey == "ui_lang") { lines.push_back("ui_lang=" + ul + "\n"); foundUi = true; continue; }
                 if (lkey == "region_x" || lkey == "region_y" || lkey == "region_w" ||
-                    lkey == "region_h" || lkey == "region_enabled") { foundRegion = true; continue; }
+                    lkey == "region_h" || lkey == "region_enabled") { continue; }
+                if (lkey == "hud_font_size" || lkey == "hud_bar_bg") { continue; }
             }
             lines.push_back(s);
         }
@@ -194,8 +235,6 @@ void save(const Config& cfg) {
     if (!foundUi) lines.push_back("ui_lang=" + ul + "\n");
     if (!foundOaiModel) lines.push_back("openai_model=" + cfg.openaiModel + "\n");
     if (!foundOaiTransModel) lines.push_back("openai_trans_model=" + cfg.openaiTransModel + "\n");
-    if (!foundOaiKey) lines.push_back("openai_api_key=" + legacyKey + "\n");
-    if (!foundOaiUrl) lines.push_back("openai_base_url=" + legacyUrl + "\n");
     if (!foundOaiVisionKey) lines.push_back("openai_vision_api_key=" + cfg.openaiVisionApiKey + "\n");
     if (!foundOaiVisionUrl) lines.push_back("openai_vision_base_url=" + cfg.openaiVisionBaseUrl + "\n");
     if (!foundOaiTransKey) lines.push_back("openai_trans_api_key=" + cfg.openaiTransApiKey + "\n");
@@ -204,7 +243,9 @@ void save(const Config& cfg) {
     if (!foundGoogleTransKey) lines.push_back("google_trans_api_key=" + cfg.googleTransApiKey + "\n");
     if (!foundOcrKey) lines.push_back("ocr_api_key=" + cfg.ocrApiKey + "\n");
     if (!foundVisionKey) lines.push_back("vision_api_key=" + cfg.visionApiKey + "\n");
-    if (!foundRegion) {
+    if (!foundMoeOcrUrl) lines.push_back("moe_ocr_base_url=" + cfg.moeOcrBaseUrl + "\n");
+    // region_* 行在遍历阶段已被跳过（foundRegion），此处总是用当前值重写，确保修改能持久化
+    {
         char buf[128];
         snprintf(buf, sizeof(buf), "region_x=%.4f\n", cfg.ocrRegion.x);
         lines.push_back(buf);
@@ -215,6 +256,8 @@ void save(const Config& cfg) {
         snprintf(buf, sizeof(buf), "region_h=%.4f\n", cfg.ocrRegion.h);
         lines.push_back(buf);
         lines.push_back(std::string("region_enabled=") + (cfg.ocrRegion.enabled ? "1" : "0") + "\n");
+        lines.push_back("hud_font_size=" + std::to_string(cfg.hudFontSize) + "\n");
+        lines.push_back(std::string("hud_bar_bg=") + (cfg.hudBarBg ? "1" : "0") + "\n");
     }
 
     f = fopen(CONFIG_PATH, "w");

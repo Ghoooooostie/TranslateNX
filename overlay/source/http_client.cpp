@@ -80,6 +80,39 @@ HttpResponse post(const std::string& url,
     return resp;
 }
 
+HttpResponse postBinary(const std::string& url,
+                            const std::vector<uint8_t>& body,
+                            const std::vector<std::string>& headers) {
+    HttpResponse resp;
+    CURL* curl = curl_easy_init();
+    if (!curl) return resp;
+
+    curl_slist* headerList = nullptr;
+    configureCurl(curl, url, headers, resp.body, headerList);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, reinterpret_cast<const char*>(body.data()));
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+
+    CURLcode res;
+    int retries = 2;
+    while (retries >= 0) {
+        res = curl_easy_perform(curl);
+        if (res == CURLE_OK) break;
+        if (retries > 0) svcSleepThread(500000000ull);
+        retries--;
+    }
+
+    if (res == CURLE_OK) {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.statusCode);
+    } else {
+        resp.errorStr = curl_easy_strerror(res);
+    }
+
+    if (headerList) curl_slist_free_all(headerList);
+    curl_easy_cleanup(curl);
+    return resp;
+}
+
 HttpResponse get(const std::string& url,
                  const std::vector<std::string>& headers) {
     HttpResponse resp;

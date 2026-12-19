@@ -4,7 +4,8 @@
 enum class OcrApi {
     OcrSpace,
     GoogleVision,
-    OpenAiVision
+    OpenAiVision,
+    MoeTranslate
 };
 
 enum class TranslateApi {
@@ -48,6 +49,7 @@ struct Config {
     
     std::string   ocrApiKey;                // OCR.space
     std::string   visionApiKey;             // Google Vision
+    std::string   moeOcrBaseUrl;             // MoeTranslate 手机局域网 OCR 服务地址
 
     // OpenAI 兼容视觉模型 (OCR 用，独立 key/base)
     std::string   openaiVisionApiKey;       // 视觉模型 Bearer token (sk-...)
@@ -64,6 +66,10 @@ struct Config {
 
     // OCR 识别区域（默认识别最底部对话框）
     OcrRegion     ocrRegion;
+
+    // HUD（边玩边翻译常驻顶栏）显示设置
+    int           hudFontSize = 26;    // 顶栏字号（14..44）
+    bool          hudBarBg    = true;  // 是否绘制黑色背景框（关掉后只留带阴影的字，背景全透明）
 };
 
 // SD:/config/translate/config.ini

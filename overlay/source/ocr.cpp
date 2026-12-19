@@ -323,6 +323,67 @@ OcrResult runGoogleVision(std::vector<uint8_t> jpegData,
     return result;
 }
 
+// MoeTranslate 手机局域网服务：接收 JPEG，手机本地 OCR 并返回译文。
+OcrResult runMoeTranslate(std::vector<uint8_t> jpegData, const std::string& baseUrl) {
+    OcrResult result;
+    if (jpegData.empty()) {
+        result.errorMsg = "MoeTranslate: Ekran görüntüsü boş";
+        return result;
+    }
+    if (baseUrl.empty()) {
+        result.errorMsg = "MoeTranslate: 手机服务地址未设置";
+        return result;
+    }
+
+    std::string url = baseUrl;
+    while (!url.empty() && url.back() == '/') url.pop_back();
+    url += "/ocr";
+
+    HttpResponse resp = HttpClient::postBinary(url, jpegData, {"Content-Type: image/jpeg"});
+    if (!resp.ok()) {
+        if (resp.statusCode == 0) {
+            result.errorMsg = "MoeTranslate: 手机连接失败 — " + resp.errorStr;
+        } else {
+            result.errorMsg = "MoeTranslate: HTTP " + std::to_string(resp.statusCode);
+        }
+        return result;
+    }
+
+    cJSON* root = cJSON_Parse(resp.body.c_str());
+    if (!root) {
+        result.errorMsg = "MoeTranslate: 手机返回的 JSON 无效";
+        return result;
+    }
+
+    cJSON* ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    if (!cJSON_IsTrue(ok)) {
+        cJSON* error = cJSON_GetObjectItemCaseSensitive(root, "error");
+        result.errorMsg = "MoeTranslate: " + std::string(cJSON_IsString(error) ? error->valuestring : "手机服务返回失败");
+        cJSON_Delete(root);
+        return result;
+    }
+
+    cJSON* sourceText = cJSON_GetObjectItemCaseSensitive(root, "sourceText");
+    cJSON* translatedText = cJSON_GetObjectItemCaseSensitive(root, "translatedText");
+    if (cJSON_IsString(sourceText)) result.fullText = sourceText->valuestring;
+    if (cJSON_IsString(translatedText)) result.translatedText = translatedText->valuestring;
+    if (result.translatedText.empty()) {
+        result.errorMsg = "MoeTranslate: 手机未返回译文";
+        cJSON_Delete(root);
+        return result;
+    }
+
+    if (!result.fullText.empty()) {
+        OcrWord word;
+        word.text = result.fullText;
+        word.x = 0.0f; word.y = 0.0f; word.w = 1.0f; word.h = 1.0f;
+        result.words.push_back(word);
+    }
+    result.success = true;
+    cJSON_Delete(root);
+    return result;
+}
+
 // OpenAI 兼容视觉大模型 (自定义端点) — 截图里ki metni ayıklar
 OcrResult runOpenAiVision(std::vector<uint8_t> jpegData,
                           const std::string& apiKey,

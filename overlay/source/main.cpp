@@ -15,6 +15,9 @@
 #include <atomic>
 #include <mutex>
 #include <algorithm>
+#include <cstdio>
+#include <cstdarg>
+#include <cstring>
 #include <switch.h>
 
 // ─── Global durum ─────────────────────────────────────────────────────────
@@ -25,7 +28,65 @@ static std::vector<OcrWord> g_ocrWords;
 static std::vector<std::string> g_translatedLines;
 static std::string       g_errorText;
 static std::string       g_originalText;
+
+// 按手机 API 返回的换行拆分译文，保留多源结果的逐行显示。
+static std::vector<std::string> splitRemoteTranslation(const std::string& text) {
+    std::vector<std::string> lines;
+    std::stringstream stream(text);
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) lines.push_back(line);
+    }
+    if (lines.empty() && !text.empty()) lines.push_back(text);
+    return lines;
+}
 static Screenshot        g_lastShot;   // 裁剪后的截图（含 regionX/Y/W/H，用于 OCR box 还原）
+static bool              g_autoMode = false;
+static std::string       g_lastAutoSourceText;
+static constexpr int     AUTO_CAPTURE_INTERVAL_FRAMES = 30; // 约 0.5 秒检查一次画面变化（原来 90 帧≈1.5 秒，太慢）
+static std::string       g_selfOverlayPath;    // 当前 .ovl 路径，用于重新拉起自己进入 --hud / --region 模式
+static u64               g_diagStartTick = 0;
+
+// 把运行诊断追加到 sdmc:/switch/TranslateNX_diag.txt（排查 HUD 启动/焦点/耗时用）
+static void diagLog(const char* fmt, ...) {
+    FILE* f = fopen("sdmc:/switch/TranslateNX_diag.txt", "a");
+    if (!f) return;
+    if (g_diagStartTick != 0) {
+        const u64 ms = armTicksToNs(svcGetSystemTick() - g_diagStartTick) / 1000000ULL;
+        fprintf(f, "[%llu ms] ", (unsigned long long)ms);
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+// 解析当前 overlay 自身的 .ovl 路径：UltraHand 启动 overlay 时 argv[0] 为文件名。
+static std::string resolveSelfOverlayPath(int argc, char** argv) {
+    const std::string dir = "sdmc:/switch/.overlays/";
+    if (argc > 0 && argv[0] && argv[0][0]) {
+        std::string a = argv[0];
+        std::string full = (a.find('/') != std::string::npos || a.find(':') != std::string::npos) ? a : (dir + a);
+        FILE* f = fopen(full.c_str(), "rb");
+        if (f) { fclose(f); return full; }
+    }
+    const char* names[] = {"translate.ovl", "translatenx.ovl", "TranslateNX.ovl"};
+    for (const char* n : names) {
+        std::string p = dir + n;
+        FILE* f = fopen(p.c_str(), "rb");
+        if (f) { fclose(f); return p; }
+    }
+    return dir + "translate.ovl";
+}
+
+// 以指定参数重新拉起本 overlay：--hud = 常驻透明顶栏（边玩边翻译），--region = 全屏触摸选区。
+static void relaunchSelf(const char* args) {
+    tsl::setNextOverlay(g_selfOverlayPath, args);
+    tsl::Overlay::get()->close();
+}
 
 // ─── Yardımcı Fonksiyon: UI Çevirisi (tr / en / zh) ──────────────────────
 static std::string L(const std::string& tr, const std::string& en, const std::string& zh) {
@@ -44,8 +105,8 @@ class OnScreenOverlayGui;
 void reloadOverlay();
 
 // ─── Arka planda çeviri yap ────────────────────────────────────────────────
-static void doTranslate(std::vector<uint8_t> jpegData) {
-    {
+static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = false) {
+    if (!automaticMode) {
         std::lock_guard<std::mutex> lk(g_resultMutex);
         g_ocrWords.clear();
         g_translatedLines.clear();
@@ -77,6 +138,8 @@ static void doTranslate(std::vector<uint8_t> jpegData) {
             return;
         }
         ocr = Ocr::runOpenAiVision(jpegData, g_config.openaiVisionApiKey, g_config.openaiVisionBaseUrl, g_config.openaiModel, g_config.srcLang);
+    } else if (g_config.ocrApi == OcrApi::MoeTranslate) {
+        ocr = Ocr::runMoeTranslate(jpegData, g_config.moeOcrBaseUrl);
     } else {
         ocr = Ocr::runOcrSpace(jpegData, g_config.ocrApiKey, g_config.srcLang);
     }
@@ -84,6 +147,38 @@ static void doTranslate(std::vector<uint8_t> jpegData) {
     if (!ocr.success) {
         std::lock_guard<std::mutex> lk(g_resultMutex);
         g_errorText   = ocr.errorMsg;
+        g_translating = false;
+        return;
+    }
+
+    const std::string sourceText = ocr.fullText;
+    {
+        std::lock_guard<std::mutex> lk(g_resultMutex);
+        if (automaticMode && sourceText == g_lastAutoSourceText) {
+            g_errorText.clear();
+            g_translating = false;
+            return;
+        }
+    }
+
+    if (automaticMode && sourceText.empty()) {
+        std::lock_guard<std::mutex> lk(g_resultMutex);
+        g_lastAutoSourceText.clear();
+        g_originalText.clear();
+        g_ocrWords = ocr.words;
+        g_translatedLines.clear();
+        g_errorText.clear();
+        g_translating = false;
+        return;
+    }
+
+    if (g_config.ocrApi == OcrApi::MoeTranslate) {
+        std::lock_guard<std::mutex> lk(g_resultMutex);
+        if (automaticMode) g_lastAutoSourceText = sourceText;
+        g_originalText = sourceText;
+        g_ocrWords = ocr.words;
+        g_translatedLines = splitRemoteTranslation(ocr.translatedText);
+        g_errorText.clear();
         g_translating = false;
         return;
     }
@@ -139,15 +234,95 @@ static void doTranslate(std::vector<uint8_t> jpegData) {
     }
 
     std::lock_guard<std::mutex> lk(g_resultMutex);
-    g_originalText = ocr.fullText;
+    g_originalText = sourceText;
     g_ocrWords = filteredWords;
     if (tr.success) {
+        if (automaticMode) g_lastAutoSourceText = sourceText;
         g_translatedLines = tr.translatedLines;
         g_errorText.clear();
     } else {
         g_errorText = tr.errorMsg;
     }
     g_translating = false;
+}
+
+// ─── 异步翻译工作线程：截屏 + 裁剪 + OCR / HTTP 翻译全部放到后台线程 ──────
+// 原来 doTranslate 在 Gui::update() 里同步执行（curl 阻塞数秒），期间 overlay 主循环
+// 完全卡死；现在主线程只负责按帧调度，后台线程一次跑一个任务，主线程继续每帧刷新，
+// 且截屏/裁剪（stb 解码+重编码 JPEG）也不再占用主线程。
+static std::atomic<bool> g_workerBusy{false};
+static bool              g_workerThreadAlive = false;
+static Thread            g_workerThread = {};
+static std::atomic<u64>  g_lastSentHash{0};   // 上一次真正发给 OCR 的裁剪后 JPEG 哈希（相同画面跳过上传）
+
+static u64 fnv1a64(const std::vector<uint8_t>& data) {
+    u64 h = 1469598103934665603ULL;
+    for (uint8_t b : data) { h ^= b; h *= 1099511628211ULL; }
+    return h;
+}
+
+static int hudMaxBarHeightPx();
+
+static void reapTranslateWorker() {
+    if (!g_workerThreadAlive) return;
+    if (g_workerBusy.load(std::memory_order_acquire)) return;
+    threadWaitForExit(&g_workerThread);
+    threadClose(&g_workerThread);
+    g_workerThreadAlive = false;
+}
+
+static void translateWorkerMain(void*) {
+    auto stopQuiet = [](bool failed, const char* what) {
+        if (failed) {
+            std::lock_guard<std::mutex> lk(g_resultMutex);
+            g_errorText = L("OCR Hatası: Ekran görüntüsü alınamadı", "OCR Error: Screenshot could not be captured", "OCR 错误：无法截取屏幕");
+        }
+        diagLog(what);
+        g_translating = false;
+        g_workerBusy.store(false, std::memory_order_release);
+    };
+
+    diagLog("worker start: capture");
+    auto shot = ScreenshotCapture::capture(65);
+    if (shot.jpegData.empty()) {
+        stopQuiet(true, "capture FAILED (empty jpeg)");
+        return;
+    }
+    diagLog("worker captured bytes=%zu", shot.jpegData.size());
+
+    // 裁掉自己画的顶部译文条（按当前字号动态计算高度），否则 OCR 会读到顶栏文字自我循环
+    const float kHudBarSafeBottom = (float)hudMaxBarHeightPx() / 720.0f;
+    float rx = 0.0f, ry = kHudBarSafeBottom, rw = 1.0f, rh = 1.0f - kHudBarSafeBottom;
+    if (g_config.ocrRegion.enabled) {
+        rx = g_config.ocrRegion.x;
+        rw = g_config.ocrRegion.w;
+        const float top = std::max(g_config.ocrRegion.y, kHudBarSafeBottom);
+        const float bottom = g_config.ocrRegion.y + g_config.ocrRegion.h;
+        if (bottom - top > 0.05f) {
+            ry = top;
+            rh = bottom - top;
+        }
+    }
+    if (rw > 0.0f && rh > 0.0f) {
+        shot.regionCrop(rx, ry, rw, rh);
+    }
+
+    // 画面与上次上传的裁剪图完全一致 → 不再请求手机 OCR/翻译（静止对话时省掉 2~3 秒一轮的无效请求）
+    const u64 h = fnv1a64(shot.jpegData);
+    if (h == g_lastSentHash.load(std::memory_order_acquire)) {
+        stopQuiet(false, "worker skip: frame unchanged");
+        return;
+    }
+    g_lastSentHash.store(h, std::memory_order_release);
+
+    g_lastShot = std::move(shot);
+    diagLog("worker upload bytes=%zu", g_lastShot.jpegData.size());
+    doTranslate(std::move(g_lastShot.jpegData), true);
+    {
+        std::lock_guard<std::mutex> lk(g_resultMutex);
+        diagLog("worker done err=%d lines=%zu", (int)!g_errorText.empty(), g_translatedLines.size());
+    }
+    g_workerBusy.store(false, std::memory_order_release);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -188,7 +363,8 @@ public:
         std::vector<std::pair<OcrApi, std::string>> apis = {
             {OcrApi::OcrSpace, "OCR.space"},
             {OcrApi::GoogleVision, "Google Vision"},
-            {OcrApi::OpenAiVision, "OpenAI Vision"}
+            {OcrApi::OpenAiVision, "OpenAI Vision"},
+            {OcrApi::MoeTranslate, "MoeTranslate Phone OCR"}
         };
 
         for (const auto& api : apis) {
@@ -337,11 +513,14 @@ class SettingsGui : public tsl::Gui {
         
         if (m_ocrApiItem) {
             if (g_config.ocrApi == OcrApi::GoogleVision) m_ocrApiItem->setValue("Google Vision");
+            else if (g_config.ocrApi == OcrApi::OpenAiVision) m_ocrApiItem->setValue("OpenAI Vision");
+            else if (g_config.ocrApi == OcrApi::MoeTranslate) m_ocrApiItem->setValue("MoeTranslate Phone");
             else m_ocrApiItem->setValue("OCR.space");
         }
         if (m_transApiItem) {
             if (g_config.translateApi == TranslateApi::DeepL) m_transApiItem->setValue("DeepL");
             else if (g_config.translateApi == TranslateApi::GoogleCloud) m_transApiItem->setValue("Google Cloud");
+            else if (g_config.translateApi == TranslateApi::OpenAiTranslate) m_transApiItem->setValue("OpenAI Translate");
             else m_transApiItem->setValue("MyMemory");
         }
     }
@@ -413,12 +592,46 @@ public:
             : L("Kapalı (tam ekran)", "OFF (full screen)", "关 (全屏)"));
         regionItem->setClickListener([](u64 keys) -> bool {
             if (keys & HidNpadButton_A) {
-                tsl::changeTo<RegionEditorGui>();
+                // 全屏触摸选区：重新拉起本 overlay 进入 --region 模式（1280x720 透明画布，直接盖在游戏画面上框选）
+                relaunchSelf("--region");
                 return true;
             }
             return false;
         });
         list->addItem(regionItem);
+
+        list->addItem(new tsl::elm::CategoryHeader(L("HUD (OTOMATİK ÇEVİRİ)", "HUD (AUTO TRANSLATE)", "HUD（自动翻译顶栏）")));
+
+        // 顶栏字体大小：← 减小 2，→ 增大 2（范围 14..44），立即写回 config.ini
+        auto* fontItem = new tsl::elm::ListItem(L("Yazı Boyutu", "Font Size", "字体大小"));
+        fontItem->setValue(std::to_string(g_config.hudFontSize));
+        fontItem->setClickListener([fontItem](u64 keys) -> bool {
+            if (keys & HidNpadButton_Left) {
+                g_config.hudFontSize = std::max(14, g_config.hudFontSize - 2);
+            } else if (keys & HidNpadButton_Right) {
+                g_config.hudFontSize = std::min(44, g_config.hudFontSize + 2);
+            } else {
+                return false;
+            }
+            ConfigManager::save(g_config);
+            fontItem->setValue(std::to_string(g_config.hudFontSize));
+            return true; // 方向键被本项吃掉，焦点不会乱跑
+        });
+        list->addItem(fontItem);
+
+        // 黑色背景框 开/关（关闭后背景完全透明，只留带投影的白色文字）
+        auto* bgItem = new tsl::elm::ListItem(L("Arka Plan Kutusu", "Background Box", "黑色背景框"));
+        bgItem->setValue(g_config.hudBarBg ? L("Açık", "ON", "显示") : L("Kapalı", "OFF", "隐藏"));
+        bgItem->setClickListener([bgItem](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                g_config.hudBarBg = !g_config.hudBarBg;
+                ConfigManager::save(g_config);
+                bgItem->setValue(g_config.hudBarBg ? L("Açık", "ON", "显示") : L("Kapalı", "OFF", "隐藏"));
+                return true;
+            }
+            return false;
+        });
+        list->addItem(bgItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("OCR API ANAHTARLARI", "OCR API KEYS", "OCR API 密钥")));
 
@@ -431,6 +644,22 @@ public:
         editVisItem->setValue(g_config.visionApiKey.empty() ? L("Pasif", "None", "未设置") : L("Aktif", "Set", "已设置"));
         editVisItem->setValueColor(g_config.visionApiKey.empty() ? tsl::Color(15, 0, 0, 15) : tsl::Color(0, 15, 0, 15));
         list->addItem(editVisItem);
+
+        auto* moeUrlItem = new tsl::elm::ListItem(L("MoeTranslate 手机地址", "MoeTranslate Phone URL", "MoeTranslate 手机地址"));
+        moeUrlItem->setValue(g_config.moeOcrBaseUrl.empty() ? L("未设置", "Not set", "未设置") : g_config.moeOcrBaseUrl);
+        moeUrlItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                std::string value = g_config.moeOcrBaseUrl;
+                if (ConfigManager::promptKeyboard("MoeTranslate URL", value)) {
+                    g_config.moeOcrBaseUrl = value;
+                    ConfigManager::save(g_config);
+                    reloadOverlay();
+                }
+                return true;
+            }
+            return false;
+        });
+        list->addItem(moeUrlItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("ÇEVİRİ API ANAHTARLARI", "TRANSLATE API KEYS", "翻译 API 密钥")));
 
@@ -881,6 +1110,210 @@ public:
     }
 };
 
+// 按实际字形宽度换行（Renderer 的 maxWidth 参数是直接裁剪而不是自动换行）。
+static std::vector<std::string> wrapToWidth(tsl::gfx::Renderer* renderer, const std::string& text, u32 fontSize, s32 maxWidth) {
+    std::vector<std::string> lines;
+    std::string line;
+    s32 lineW = 0;
+    for (size_t i = 0; i < text.size(); ) {
+        if (text[i] == '\r' || text[i] == '\n') {
+            if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') ++i;
+            lines.push_back(line);
+            line.clear();
+            lineW = 0;
+            ++i;
+            continue;
+        }
+        unsigned char fb = (unsigned char)text[i];
+        size_t len = 1;
+        if ((fb & 0xE0) == 0xC0) len = 2;
+        else if ((fb & 0xF0) == 0xE0) len = 3;
+        else if ((fb & 0xF8) == 0xF0) len = 4;
+        if (i + len > text.size()) len = text.size() - i;
+        std::string ch = text.substr(i, len);
+        s32 chW = renderer->getTextDimensions(ch, false, fontSize).first;
+        if (!line.empty() && lineW + chW > maxWidth) {
+            lines.push_back(line);
+            line.clear();
+            lineW = 0;
+            if (ch == " ") { i += len; continue; }
+        }
+        line += ch;
+        lineW += chW;
+        i += len;
+    }
+    if (!line.empty() || lines.empty()) lines.push_back(line);
+    return lines;
+}
+
+// 顶栏可能占用的最大高度（像素）：4 行 × (字号+行距) + 上下留白。用于自动截屏时裁掉自己画的顶栏。
+static int hudMaxBarHeightPx() {
+    const int fs = std::max(14, std::min(44, g_config.hudFontSize));
+    return 10 * 2 + 4 * (fs + 6) - 6 + 8;
+}
+
+// 常驻 HUD（--hud 模式）的顶部译文条：覆盖全屏 1280x720 透明画布，游戏仍在底下运行并接收输入。
+class AutoTranslationElement : public tsl::elm::Element {
+public:
+    // 设置自动顶栏覆盖整个屏幕画布。
+    void layout(u16 parentX, u16 parentY, u16 parentWidth, u16 parentHeight) override {
+        this->setBoundaries(parentX, parentY, parentWidth, parentHeight);
+    }
+
+    // 每帧绘制：先清成全透明（双缓冲下不擦除会残留上一句/闪烁），再按设置画顶栏。
+    // 多源翻译（g_translatedLines 多条）每个来源单独一行，不做空格拼接。
+    void draw(tsl::gfx::Renderer* renderer) override {
+        // 清屏为全透明：libtesla 双缓冲交替显示，若不每帧擦除，旧文字会残留在另一个缓冲里，
+        // 表现为“上一句译文没消掉”和顶栏一直闪。
+        renderer->clearScreen();
+
+        const u32 fontSize = (u32)std::max(14, std::min(44, g_config.hudFontSize));
+        const u16 lineGap = 6;
+        const u16 padX = 20;
+        const u16 padY = 10;
+        const size_t maxLines = 4;
+        const bool barBg = g_config.hudBarBg;
+
+        bool error = false;
+        bool translating = g_translating.load();
+        std::vector<std::string> sourceLines;
+        {
+            std::lock_guard<std::mutex> lk(g_resultMutex);
+            if (!g_errorText.empty()) {
+                error = true;
+                sourceLines.push_back(L("HATA: ", "ERROR: ", "错误：") + g_errorText);
+            } else {
+                for (const auto& l : g_translatedLines) {
+                    if (!l.empty()) sourceLines.push_back(l);
+                }
+            }
+        }
+
+        std::vector<std::string> lines;
+        bool truncated = false;
+        const s32 maxW = 1280 - padX * 2;
+        for (const auto& src : sourceLines) {
+            auto wrapped = wrapToWidth(renderer, src, fontSize, maxW);
+            for (auto& wl : wrapped) {
+                if (lines.size() >= maxLines) { truncated = true; break; }
+                lines.push_back(std::move(wl));
+            }
+            if (truncated) break;
+        }
+        if (lines.empty()) {
+            lines.push_back(translating
+                ? L("Çeviri yapılıyor...", "Translating...", "正在翻译...")
+                : L("Otomatik çeviri açık · [-] ile çık", "Auto translation on · press [-] to stop", "自动翻译已开启 · 按 [-] 退出"));
+        }
+        if (truncated && !lines.empty()) {
+            lines.back() += "...";
+        }
+
+        const u16 lineH = (u16)(fontSize + lineGap);
+        const u16 barH  = (u16)(padY * 2 + lines.size() * lineH - lineGap);
+        if (barBg) {
+            // Color 通道是 4bit：11/15 ≈ 73% 不透明的黑底
+            renderer->drawRect(0, 0, 1280, barH, tsl::Color(0, 0, 0, 11));
+        }
+        u16 y = padY;
+        for (const auto& line : lines) {
+            if (!barBg) {
+                // 关掉黑框时先画一层黑色投影，保证亮色画面上仍清晰可读
+                renderer->drawString(line, false, padX + 2, y + fontSize - 3, fontSize, tsl::Color(0, 0, 0, 15));
+            }
+            renderer->drawString(line, false, padX, y + fontSize - 5, fontSize,
+                                 error ? tsl::Color(255, 120, 120, 255) : tsl::Color(255, 255, 255, 255));
+            y += lineH;
+        }
+    }
+
+    // 顶部浮层不抢占游戏按键焦点。
+    bool handleInput(u64, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        return false;
+    }
+};
+
+// 自动模式 GUI：定时截取游戏层，并在文字变化后发送一次翻译请求。
+class AutoTranslationGui : public tsl::Gui {
+    size_t m_oldBackgroundAlpha = 0;
+    int m_frames = 0;
+
+public:
+    // 让自动翻译保持透明顶栏样式。
+    AutoTranslationGui() {
+        m_oldBackgroundAlpha = tsl::defaultBackgroundAlpha;
+        tsl::defaultBackgroundAlpha = 0;
+    }
+
+    // 退出自动模式时恢复 Overlay 的背景设置。
+    ~AutoTranslationGui() {
+        tsl::defaultBackgroundAlpha = m_oldBackgroundAlpha;
+    }
+
+    // 创建动态译文顶栏并把输入焦点还给游戏。
+    tsl::elm::Element* createUI() override {
+        tsl::hlp::requestForeground(false);
+        diagLog("HUD createUI fb=%ux%u default=%u fg=%d",
+                (unsigned)tsl::cfg::FramebufferWidth, (unsigned)tsl::cfg::FramebufferHeight,
+                (unsigned)ult::DefaultFramebufferWidth,
+                (int)ult::currentForeground.load(std::memory_order_acquire));
+        auto* drawer = new AutoTranslationElement();
+        drawer->setBoundaries(0, 0, 1280, 720);
+        return drawer;
+    }
+
+    // 帧循环：释放输入焦点给游戏 + 定时调度后台线程（截屏/裁剪/OCR/翻译都在后台线程里做）。
+    void update() override {
+        static int s_frame = 0;
+        ++s_frame;
+        if (s_frame == 1) {
+            diagLog("update first frame fg=%d", (int)ult::currentForeground.load(std::memory_order_acquire));
+        }
+
+        // libtesla 显示 overlay 时会 requestForeground(true) 抢走游戏输入；
+        // 一旦发现焦点被抢回就立刻还给游戏，并周期性重新压实（防止截屏/系统事件后系统把焦点又给回 overlay）。
+        if (ult::currentForeground.load(std::memory_order_acquire)) {
+            diagLog("fg stolen by overlay -> release to game (frame=%d)", s_frame);
+            tsl::hlp::requestForeground(false);
+        } else if (s_frame % 15 == 0) {
+            tsl::hlp::requestForeground(false);
+        }
+
+        if (!g_autoMode) return;
+
+        reapTranslateWorker();
+
+        if (g_translating.load() || g_workerBusy.load(std::memory_order_acquire)) return;
+        if (++m_frames < AUTO_CAPTURE_INTERVAL_FRAMES) return;
+        m_frames = 0;
+        g_translating = true;
+        g_workerBusy.store(true, std::memory_order_release);
+
+        // 后台线程自己完成：截屏 → 裁掉顶栏/裁剪识别区域 → 与上一帧比对（相同则跳过上传）→ OCR/翻译
+        if (R_SUCCEEDED(threadCreate(&g_workerThread, translateWorkerMain, nullptr, nullptr, 0x80000, 0x2c, -2))
+                && R_SUCCEEDED(threadStart(&g_workerThread))) {
+            g_workerThreadAlive = true;
+        } else {
+            g_workerBusy.store(false, std::memory_order_release);
+            g_translating = false;
+            diagLog("worker spawn FAILED");
+        }
+    }
+
+    // 按减号退出自动翻译并关闭当前 Overlay；游戏里的 B 键只吞掉，不能把浮层关掉。
+    bool handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        if (keysDown & HidNpadButton_Minus) {
+            g_autoMode = false;
+            g_translating = false;
+            tsl::Overlay::get()->close();
+            return true;
+        }
+        // libtesla 的通用返回逻辑会把 B 当成“后退”关闭 overlay，这里拦下来把按键让回游戏
+        if (keysDown & HidNpadButton_B) return true;
+        return false;
+    }
+};
+
 // ─── Global olarak çekilen fotoğrafı saklayalım ───────────────────────────
 static std::vector<uint8_t> g_screenshotData;
 
@@ -902,9 +1335,9 @@ public:
             // Ana thread üzerinde senkron olarak çalıştır (sysmodule'de std::thread crash'e sebep oluyor)
             doTranslate(std::move(g_screenshotData));
             g_screenshotData.clear();
-            
-            tsl::goBack(); // LoadingGui'yi kapat
-            tsl::changeTo<TranslationResultGui>(); // Sonuclari goster
+
+            // Tek adımda sonuç ekranına geç; aynı frame içinde önce geri dönmek çökebiliyor.
+            tsl::swapTo<TranslationResultGui>();
         }
     }
     
@@ -938,9 +1371,9 @@ public:
             }
             g_lastShot = shot;
             g_screenshotData = std::move(shot.jpegData);
-            
-            tsl::goBack(); // ScreenshotWaitGui'yi kapat
-            tsl::changeTo<LoadingGui>(); // Kullanıcıya yükleniyor ekranını göster
+
+            // Aynı frame içinde geri dönüp tekrar geçmek yerine tek hamlede ilerle.
+            tsl::swapTo<LoadingGui>();
         }
     }
     
@@ -949,20 +1382,61 @@ public:
     }
 };
 
+// 清空上一轮结果，准备开始新的翻译流程。
+static void resetTranslationState() {
+    std::lock_guard<std::mutex> lk(g_resultMutex);
+    g_ocrWords.clear();
+    g_translatedLines.clear();
+    g_errorText.clear();
+    g_originalText.clear();
+    g_lastAutoSourceText.clear();
+}
+
+// 启动手动单次翻译，保留原有的截图后显示结果流程。
+static void beginManualTranslation() {
+    g_autoMode = false;
+    resetTranslationState();
+    g_translating = true;
+    tsl::changeTo<ScreenshotWaitGui>();
+}
+
+// 启动常驻自动翻译顶栏：重新拉起本 overlay 进入 --hud 模式（1280x720 全屏透明层 + requestForeground(false)）。
+static void beginAutoTranslation() {
+    g_autoMode = true;
+    resetTranslationState();
+    g_translating = false;
+    relaunchSelf("--hud");
+}
+
 class TranslateGui : public tsl::Gui {
 public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.0.0");
+            "by SertAy - 1.3.0");
 
         auto* list = new tsl::elm::List();
 
         auto* translateBtn = new tsl::elm::ListItem(L("Çeviriye Başla", "Start Translating", "开始翻译"));
         translateBtn->setClickListener([](u64 keys) -> bool {
-            return false; // handleInput'da islenecek
+            if (keys & HidNpadButton_A) {
+                beginManualTranslation();
+                return true;
+            }
+            return false;
         });
         list->addItem(translateBtn);
+
+        auto* autoTranslateBtn = new tsl::elm::ListItem(
+            L("Otomatik Çeviri (oynarken)", "Auto Translation (while playing)", "自动翻译（边玩边翻译）"));
+        autoTranslateBtn->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                beginAutoTranslation();
+                return true;
+            }
+            return false;
+        });
+        list->addItem(autoTranslateBtn);
 
         auto* helpItem = new tsl::elm::ListItem(L("Yardım & Rehber", "Help & Guide", "帮助 & 指南"));
         helpItem->setClickListener([](u64 keys) -> bool {
@@ -995,21 +1469,6 @@ public:
     bool handleInput(u64 keysDown, u64,
                      const HidTouchState&,
                      HidAnalogStickState, HidAnalogStickState) override {
-        if ((keysDown & HidNpadButton_A) && !g_translating) {
-            {
-                std::lock_guard<std::mutex> lk(g_resultMutex);
-                g_translatedLines.clear();
-                g_errorText.clear();
-                g_originalText.clear();
-                g_ocrWords.clear();
-            }
-            g_translating = true;
-            
-            // Önce menüyü gizleyen wait ekranına geç
-            tsl::changeTo<ScreenshotWaitGui>(); 
-            
-            return true;
-        }
         if (keysDown & HidNpadButton_Y) {
             tsl::changeTo<SettingsGui>();
             return true;
@@ -1019,91 +1478,226 @@ public:
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SAYFA: OCR 识别区域编辑器（局部识别）
+// OCR 识别区域编辑器（--region 模式）：1280x720 全屏透明浮层
+// 参考 MoeTranslate 的 CropView：手指直接拖动选区 —— 框内移动 / 四角缩放 / 空白处重新拉框
 // ═══════════════════════════════════════════════════════════════════════════
 class RegionEditorGui : public tsl::Gui {
-    OcrRegion m_region;   // 编辑中的副本
-    bool      m_enabled;  // 局部识别开关
-    int       m_frames = 0;
+    enum DragMode { DRAG_NONE = 0, DRAG_LT, DRAG_RT, DRAG_LB, DRAG_RB, DRAG_MOVE, DRAG_NEW };
 
-    void clampRegion() {
-        auto c = [](float& v, float lo, float hi){ if (v < lo) v = lo; if (v > hi) v = hi; };
-        c(m_region.x, 0.0f, 1.0f);
-        c(m_region.y, 0.0f, 1.0f);
-        c(m_region.w, 0.02f, 1.0f);
-        c(m_region.h, 0.02f, 1.0f);
-        if (m_region.x + m_region.w > 1.0f) m_region.x = 1.0f - m_region.w;
-        if (m_region.y + m_region.h > 1.0f) m_region.y = 1.0f - m_region.h;
+    OcrRegion m_region;          // 编辑中的副本（归一化 0..1，相对 1280x720）
+    bool      m_enabled = false; // 局部识别开关
+    size_t    m_oldBgAlpha = 0;
+
+    int   m_drag = DRAG_NONE;
+    bool  m_touching = false;
+    float m_moveOffX = 0.0f, m_moveOffY = 0.0f;
+    float m_newStartX = 0.0f, m_newStartY = 0.0f;
+
+    static constexpr float MIN_SIZE = 48.0f; // 选区最小像素尺寸
+
+    void getPx(float& x, float& y, float& w, float& h) const {
+        x = m_region.x * 1280.0f;
+        y = m_region.y * 720.0f;
+        w = m_region.w * 1280.0f;
+        h = m_region.h * 720.0f;
+    }
+
+    // 以像素坐标写回归一化选区，并夹在 1280x720 屏幕内。
+    void setPx(float x, float y, float w, float h) {
+        if (w < MIN_SIZE) w = MIN_SIZE;
+        if (h < MIN_SIZE) h = MIN_SIZE;
+        if (w > 1280.0f) w = 1280.0f;
+        if (h > 720.0f) h = 720.0f;
+        if (x < 0.0f) x = 0.0f;
+        if (y < 0.0f) y = 0.0f;
+        if (x + w > 1280.0f) x = 1280.0f - w;
+        if (y + h > 720.0f)  y = 720.0f - h;
+        m_region.x = x / 1280.0f;
+        m_region.y = y / 720.0f;
+        m_region.w = w / 1280.0f;
+        m_region.h = h / 720.0f;
     }
 
     void drawOverlay(tsl::gfx::Renderer* r) {
         r->clearScreen();
-        s32 x = (s32)(m_region.x * 1280.0f);
-        s32 y = (s32)(m_region.y * 720.0f);
-        s32 w = (s32)(m_region.w * 1280.0f);
-        s32 h = (s32)(m_region.h * 720.0f);
-        r->drawRect(0, 0, 1280, y, tsl::Color(0, 0, 0, 140));
-        r->drawRect(0, y + h, 1280, 720 - (y + h), tsl::Color(0, 0, 0, 140));
-        r->drawRect(0, y, x, h, tsl::Color(0, 0, 0, 140));
-        r->drawRect(x + w, y, 1280 - (x + w), h, tsl::Color(0, 0, 0, 140));
+        const s32 x = (s32)(m_region.x * 1280.0f);
+        const s32 y = (s32)(m_region.y * 720.0f);
+        const s32 w = (s32)(m_region.w * 1280.0f);
+        const s32 h = (s32)(m_region.h * 720.0f);
+
+        // 选区外压暗（MoeTranslate CropView 风格）
+        const tsl::Color shade(0, 0, 0, 140);
+        r->drawRect(0, 0, 1280, y, shade);
+        r->drawRect(0, y + h, 1280, 720 - (y + h), shade);
+        r->drawRect(0, y, x, h, shade);
+        r->drawRect(x + w, y, 1280 - (x + w), h, shade);
+
+        // 选框边框 + 四角手柄
         r->drawRect(x, y, w, h, tsl::Color(255, 60, 60, 255));
         r->drawRect(x + 2, y + 2, w - 4, h - 4, tsl::Color(255, 60, 60, 120));
+        const s32 hl = 26;
+        const tsl::Color hc(255, 255, 255, 255);
+        r->drawRect(x - 3, y - 3, hl, 6, hc);              r->drawRect(x - 3, y - 3, 6, hl, hc);
+        r->drawRect(x + w - hl + 3, y - 3, hl, 6, hc);     r->drawRect(x + w - 3, y - 3, 6, hl, hc);
+        r->drawRect(x - 3, y + h - 3, hl, 6, hc);          r->drawRect(x - 3, y + h - hl + 3, 6, hl, hc);
+        r->drawRect(x + w - hl + 3, y + h - 3, hl, 6, hc); r->drawRect(x + w - 3, y + h - hl + 3, 6, hl, hc);
 
-        r->drawString(L("方向键: 移动区域", "D-pad: move region", "方向键: 移动区域").c_str(), false,
-                      40, 60, 22, tsl::Color(255,255,255,255));
-        r->drawString(L("ZL/ZR: 宽  X/Y: 高  (-): 开关", "ZL/ZR: width  X/Y: height  (-): toggle", "ZL/ZR: 宽  X/Y: 高  (-): 开关").c_str(), false,
-                      40, 90, 22, tsl::Color(255,255,255,255));
-        r->drawString(L("A: 保存并退出   B: 取消", "A: save & exit   B: cancel", "A: 保存并退出   B: 取消").c_str(), false,
-                      40, 120, 22, tsl::Color(255,255,255,255));
-        std::string status = m_enabled
+        // 顶部说明条
+        r->drawRect(0, 0, 1280, 52, tsl::Color(0, 0, 0, 200));
+        r->drawString(L("触摸拖动框选识别区域：框内移动 / 四角缩放 / 空白处重新拉框",
+                        "Touch to select region: drag inside to move, corners to resize, empty area to redraw",
+                        "触摸拖动框选识别区域：框内移动 / 四角缩放 / 空白处重新拉框").c_str(),
+                      false, 16, 34, 22, tsl::Color(255, 255, 255, 255));
+
+        // 底部状态条
+        r->drawRect(0, 720 - 70, 1280, 70, tsl::Color(0, 0, 0, 200));
+        const std::string status = m_enabled
             ? L("局部识别: 开", "Region OCR: ON", "局部识别: 开")
             : L("局部识别: 关 (全屏)", "Region OCR: OFF (full)", "局部识别: 关 (全屏)");
         char info[256];
-        snprintf(info, sizeof(info), "%s\nX:%.2f Y:%.2f  W:%.2f H:%.2f",
-                 status.c_str(), m_region.x, m_region.y, m_region.w, m_region.h);
-        r->drawString(info, false, 40, 170, 22, tsl::Color(0,255,120,255));
+        snprintf(info, sizeof(info), "%s   X:%d Y:%d W:%d H:%d", status.c_str(), x, y, w, h);
+        r->drawString(info, false, 16, 720 - 42, 22, tsl::Color(0, 255, 120, 255));
+        r->drawString(L("[A] 保存并启用    [B] 返回    [-] 开/关局部识别    （ZL/ZR 宽  X/Y 高  方向键/摇杆 移动）",
+                        "[A] Save & enable    [B] Back    [-] Toggle region OCR    (ZL/ZR width, X/Y height, D-pad/stick move)",
+                        "[A] 保存并启用    [B] 返回    [-] 开/关局部识别    （ZL/ZR 宽  X/Y 高  方向键/摇杆 移动）").c_str(),
+                      false, 16, 720 - 12, 20, tsl::Color(200, 200, 200, 255));
     }
 
 public:
+    RegionEditorGui() {
+        m_oldBgAlpha = tsl::defaultBackgroundAlpha;
+        tsl::defaultBackgroundAlpha = 0; // 透明画布：游戏画面仍可见
+        m_region = g_config.ocrRegion;
+        m_enabled = m_region.enabled;
+    }
+
+    ~RegionEditorGui() {
+        tsl::defaultBackgroundAlpha = m_oldBgAlpha;
+    }
+
     tsl::elm::Element* createUI() override {
-        m_region  = g_config.ocrRegion;
-        m_enabled = g_config.ocrRegion.enabled;
-        auto* drawer = new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* r, s32, s32, s32, s32){
+        auto* drawer = new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* r, s32, s32, s32, s32) {
             this->drawOverlay(r);
         });
         drawer->setBoundaries(0, 0, 1280, 720);
         return drawer;
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
-        const float STEP = 0.02f;
-        bool moved = false;
-        if (keysHeld & HidNpadButton_Up)    { m_region.y -= STEP * 0.5f; moved = true; }
-        if (keysHeld & HidNpadButton_Down)  { m_region.y += STEP * 0.5f; moved = true; }
-        if (keysHeld & HidNpadButton_Left)  { m_region.x -= STEP * 0.5f; moved = true; }
-        if (keysHeld & HidNpadButton_Right) { m_region.x += STEP * 0.5f; moved = true; }
-        if (moved) { clampRegion(); return true; }
-
-        if (keysDown & HidNpadButton_ZL) { m_region.w -= STEP; clampRegion(); return true; }
-        if (keysDown & HidNpadButton_ZR) { m_region.w += STEP; clampRegion(); return true; }
-        if (keysDown & HidNpadButton_X)  { m_region.h -= STEP; clampRegion(); return true; }
-        if (keysDown & HidNpadButton_Y)  { m_region.h += STEP; clampRegion(); return true; }
-        if (keysDown & HidNpadButton_Minus) {
-            m_enabled = !m_enabled;
-            return true;
-        }
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touch, HidAnalogStickState lstick, HidAnalogStickState) override {
+        // A 保存并启用局部识别；B 不保存返回；- 切换局部识别开关
         if (keysDown & HidNpadButton_A) {
-            m_region.enabled = m_enabled;
+            m_region.enabled = true;
             g_config.ocrRegion = m_region;
             ConfigManager::save(g_config);
-            tsl::goBack();
+            tsl::Overlay::get()->close();
             return true;
         }
         if (keysDown & HidNpadButton_B) {
-            tsl::goBack();
+            tsl::Overlay::get()->close();
             return true;
         }
-        return false;
+        if (keysDown & HidNpadButton_Minus) {
+            m_enabled = !m_enabled;
+            m_region.enabled = m_enabled;
+            g_config.ocrRegion = m_region;
+            ConfigManager::save(g_config);
+            return true;
+        }
+
+        float x, y, w, h;
+        getPx(x, y, w, h);
+
+        // ── 触摸拖动（MoeTranslate CropView 交互）──
+        const bool touchNow = (touch.x != 0 || touch.y != 0);
+        if (touchNow) {
+            const float tx = (float)touch.x, ty = (float)touch.y;
+            if (!m_touching) {
+                m_touching = true;
+                m_drag = DRAG_NONE;
+                const float R = 64.0f; // 角点感应半径
+                auto nearPt = [&](float cx, float cy) {
+                    const float dx = tx - cx, dy = ty - cy;
+                    return dx * dx + dy * dy <= R * R;
+                };
+                if (nearPt(x, y)) m_drag = DRAG_LT;
+                else if (nearPt(x + w, y)) m_drag = DRAG_RT;
+                else if (nearPt(x, y + h)) m_drag = DRAG_LB;
+                else if (nearPt(x + w, y + h)) m_drag = DRAG_RB;
+                else if (tx >= x && tx <= x + w && ty >= y && ty <= y + h) {
+                    m_drag = DRAG_MOVE;
+                    m_moveOffX = tx - x;
+                    m_moveOffY = ty - y;
+                } else {
+                    m_drag = DRAG_NEW;
+                    m_newStartX = tx;
+                    m_newStartY = ty;
+                }
+            }
+
+            const float rx = x + w, by = y + h;
+            switch (m_drag) {
+                case DRAG_MOVE:
+                    setPx(tx - m_moveOffX, ty - m_moveOffY, w, h);
+                    break;
+                case DRAG_LT: { // 拖左上角：右下角固定
+                    const float nx = std::min(tx, rx - MIN_SIZE);
+                    const float ny = std::min(ty, by - MIN_SIZE);
+                    setPx(nx, ny, rx - nx, by - ny);
+                    break;
+                }
+                case DRAG_RT: { // 拖右上角：左下角固定
+                    const float nw = std::max(MIN_SIZE, tx - x);
+                    const float ny = std::min(ty, by - MIN_SIZE);
+                    setPx(x, ny, nw, by - ny);
+                    break;
+                }
+                case DRAG_LB: { // 拖左下角：右上角固定
+                    const float nx = std::min(tx, rx - MIN_SIZE);
+                    const float nh = std::max(MIN_SIZE, ty - y);
+                    setPx(nx, y, rx - nx, nh);
+                    break;
+                }
+                case DRAG_RB: { // 拖右下角：左上角固定
+                    const float nw = std::max(MIN_SIZE, tx - x);
+                    const float nh = std::max(MIN_SIZE, ty - y);
+                    setPx(x, y, nw, nh);
+                    break;
+                }
+                case DRAG_NEW: {
+                    const float nx = std::min(m_newStartX, tx);
+                    const float ny = std::min(m_newStartY, ty);
+                    const float nw = std::max(m_newStartX, tx) - nx;
+                    const float nh = std::max(m_newStartY, ty) - ny;
+                    if (nw >= MIN_SIZE && nh >= MIN_SIZE) setPx(nx, ny, nw, nh);
+                    break;
+                }
+                default: break;
+            }
+            return true;
+        }
+        if (m_touching) {
+            m_touching = false;
+            m_drag = DRAG_NONE;
+            return true;
+        }
+
+        // ── 手柄/按键微调（底座模式没有触摸时用）──
+        bool changed = false;
+        const float sx = (lstick.x < -8000 || lstick.x > 8000) ? (float)lstick.x / 32768.0f : 0.0f;
+        const float sy = (lstick.y < -8000 || lstick.y > 8000) ? (float)lstick.y / 32768.0f : 0.0f;
+
+        if (keysHeld & HidNpadButton_Up)    { y -= 3.0f; changed = true; }
+        if (keysHeld & HidNpadButton_Down)  { y += 3.0f; changed = true; }
+        if (keysHeld & HidNpadButton_Left)  { x -= 3.0f; changed = true; }
+        if (keysHeld & HidNpadButton_Right) { x += 3.0f; changed = true; }
+        if (sy != 0.0f) { y -= sy * 14.0f; changed = true; }
+        if (sx != 0.0f) { x += sx * 14.0f; changed = true; }
+        if (keysHeld & HidNpadButton_ZL) { w -= 1.2f; changed = true; }
+        if (keysHeld & HidNpadButton_ZR) { w += 1.2f; changed = true; }
+        if (keysHeld & HidNpadButton_X)  { h -= 1.2f; changed = true; }
+        if (keysHeld & HidNpadButton_Y)  { h += 1.2f; changed = true; }
+        if (changed) setPx(x, y, w, h);
+        return changed;
     }
 };
 
@@ -1135,7 +1729,84 @@ public:
     }
 };
 
+// ─── HUD 常驻模式（--hud）：1280x720 全屏透明层 + 顶部译文条，游戏保持可操作 ───
+class HudOverlay : public tsl::Overlay {
+public:
+    void initServices() override {
+        HttpClient::init();
+        g_config = ConfigManager::load();
+    }
+
+    void exitServices() override {
+        // 退出时等后台翻译线程收尾再清理 curl，避免线程仍在请求时释放共享状态
+        for (int i = 0; i < 400 && g_workerBusy.load(std::memory_order_acquire); i++) {
+            svcSleepThread(10'000'000ULL); // 最多等 4 秒
+        }
+        reapTranslateWorker();
+        HttpClient::cleanup();
+    }
+
+    std::unique_ptr<tsl::Gui> loadInitialGui() override {
+        g_config = ConfigManager::load();
+        ult::useHapticFeedback = false;
+        tsl::overrideBackButton = true; // B 不再触发 libtesla 的 goBack/关闭 overlay，只能由 [-] 退出
+        g_autoMode = true;
+        resetTranslationState();
+        g_translating = false;
+        return initially<AutoTranslationGui>();
+    }
+};
+
+// ─── 选区编辑模式（--region）：1280x720 全屏透明层，直接盖在游戏画面上框选 ───
+class RegionEditorOverlay : public tsl::Overlay {
+public:
+    void initServices() override {
+        g_config = ConfigManager::load();
+    }
+
+    void exitServices() override {}
+
+    std::unique_ptr<tsl::Gui> loadInitialGui() override {
+        g_config = ConfigManager::load();
+        ult::useHapticFeedback = false;
+        tsl::overrideBackButton = true; // B 由 RegionEditorGui 自己处理（取消并关闭编辑层）
+        return initially<RegionEditorGui>();
+    }
+};
+
 int main(int argc, char **argv) {
     ult::useHapticFeedback = false;
+    g_diagStartTick = svcGetSystemTick();
+    g_selfOverlayPath = resolveSelfOverlayPath(argc, argv);
+
+    bool hudMode = false, regionMode = false;
+    for (int i = 0; i < argc; i++) {
+        if (!argv[i]) continue;
+        if (strcmp(argv[i], "--hud") == 0) hudMode = true;
+        else if (strcmp(argv[i], "--region") == 0) regionMode = true;
+    }
+
+    // 启动诊断：每次启动覆盖写 diag 文件，记录模式与参数（便于确认 --hud / 快捷键启动是否生效）
+    if (FILE* df = fopen("sdmc:/switch/TranslateNX_diag.txt", "w")) {
+        fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d self=%s\n",
+                argc, (int)hudMode, (int)regionMode, g_selfOverlayPath.c_str());
+        for (int i = 0; i < argc && i < 12; i++) {
+            fprintf(df, "argv[%d]=%s\n", i, argv[i] ? argv[i] : "(null)");
+        }
+        fclose(df);
+    }
+    diagLog("main entered");
+
+    if (hudMode || regionMode) {
+        // 全屏透明画布：顶部译文条 / 选区框覆盖整个 1280x720 游戏画面（默认画布只有 448x720 侧栏）
+        ult::DefaultFramebufferWidth = 1280;
+        ult::DefaultFramebufferHeight = 720;
+        // 关掉 libtesla 内置的「按 B = 返回/关闭 overlay」逻辑（tesla.hpp 中 overrideBackButton 分支）：
+        // HUD 模式里 B 交给游戏，区域编辑模式里 B 只由 RegionEditorGui 自己处理。
+        tsl::overrideBackButton = true;
+        if (regionMode) return tsl::loop<RegionEditorOverlay>(argc, argv);
+        return tsl::loop<HudOverlay>(argc, argv);
+    }
+
     return tsl::loop<TranslateOverlay>(argc, argv);
 }

@@ -21,6 +21,11 @@ namespace HttpClient {
                       const std::string& body,
                       const std::vector<std::string>& headers = {});
 
+    // 裸二进制 POST（手机 OCR API 使用）
+    HttpResponse postBinary(const std::string& url,
+                            const std::vector<uint8_t>& body,
+                            const std::vector<std::string>& headers = {});
+
     // Senkron GET
     HttpResponse get(const std::string& url,
                      const std::vector<std::string>& headers = {});
