@@ -52,6 +52,7 @@ static std::atomic<int>  g_workerOutcome{0};                 // 0=有新结果 1
 static std::atomic<bool> g_lastTranslateNoChange{false};     // 本轮是否因原文未变而跳过更新
 static std::string       g_selfOverlayPath;    // 当前 .ovl 路径，用于重新拉起自己进入 --hud / --region 模式
 static u64               g_diagStartTick = 0;
+static u64               g_hudStartTick = 0;  // HUD 本次打开时刻（“自动翻译已开启”提示只显示一次）
 static bool              g_editDisplayRegion = false; // true: 选区编辑器编辑“翻译显示区域”；false: 编辑“OCR 识别区域”
 
 // 把运行诊断追加到 sdmc:/switch/TranslateNX_diag.txt（排查 HUD 启动/焦点/耗时用）
@@ -1235,7 +1236,6 @@ public:
         }
 
         bool error = false;
-        bool translating = g_translating.load();
         std::vector<std::string> sourceLines;
         {
             std::lock_guard<std::mutex> lk(g_resultMutex);
@@ -1261,9 +1261,16 @@ public:
             if (truncated) break;
         }
         if (lines.empty()) {
-            lines.push_back(translating
-                ? L("Çeviri yapılıyor...", "Translating...", "正在翻译...")
-                : L("Otomatik çeviri açık · [-] ile çık", "Auto translation on · press [-] to stop", "自动翻译已开启 · 按 [-] 退出"));
+            // “自动翻译已开启 · 按 [-] 退出”只在本次打开 HUD 的前 3 秒显示一次；
+            // 之后没有文字/没有错误就完全透明隐藏，不再常驻占屏。
+            constexpr u64 INTRO_HINT_MS = 3000;
+            const u64 elapsedMs = (g_hudStartTick != 0)
+                ? armTicksToNs(svcGetSystemTick() - g_hudStartTick) / 1000000ULL
+                : 0;
+            if (elapsedMs >= INTRO_HINT_MS) {
+                return; // 已 clearScreen，保持全透明（按 [-] 仍可退出）
+            }
+            lines.push_back(L("Otomatik çeviri açık · [-] ile çık", "Auto translation on · press [-] to stop", "自动翻译已开启 · 按 [-] 退出"));
         }
         if (truncated && !lines.empty()) {
             lines.back() += "...";
@@ -1322,6 +1329,7 @@ public:
     // 创建动态译文顶栏并把输入焦点还给游戏。
     tsl::elm::Element* createUI() override {
         tsl::hlp::requestForeground(false);
+        g_hudStartTick = svcGetSystemTick();
         diagLog("HUD createUI fb=%ux%u default=%u fg=%d",
                 (unsigned)tsl::cfg::FramebufferWidth, (unsigned)tsl::cfg::FramebufferHeight,
                 (unsigned)ult::DefaultFramebufferWidth,
@@ -1487,7 +1495,7 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.4.1");
+            "by SertAy - 1.4.2");
 
         auto* list = new tsl::elm::List();
 
