@@ -44,7 +44,12 @@ static std::vector<std::string> splitRemoteTranslation(const std::string& text) 
 static Screenshot        g_lastShot;   // 裁剪后的截图（含 regionX/Y/W/H，用于 OCR box 还原）
 static bool              g_autoMode = false;
 static std::string       g_lastAutoSourceText;
-static constexpr int     AUTO_CAPTURE_INTERVAL_FRAMES = 30; // 约 0.5 秒检查一次画面变化（原来 90 帧≈1.5 秒，太慢）
+// 自适应检测间隔（帧）：刚翻完一句马上再查下一句；画面完全没变时降频；出错时也快速重试
+static constexpr int     AUTO_CAPTURE_INTERVAL_ACTIVE = 4;   // ≈65ms
+static constexpr int     AUTO_CAPTURE_INTERVAL_IDLE   = 30;  // ≈0.5s
+static constexpr int     AUTO_CAPTURE_INTERVAL_ERROR  = 8;   // ≈0.13s
+static std::atomic<int>  g_workerOutcome{0};                 // 0=有新结果 1=画面/文字没变 2=出错
+static std::atomic<bool> g_lastTranslateNoChange{false};     // 本轮是否因原文未变而跳过更新
 static std::string       g_selfOverlayPath;    // 当前 .ovl 路径，用于重新拉起自己进入 --hud / --region 模式
 static u64               g_diagStartTick = 0;
 static bool              g_editDisplayRegion = false; // true: 选区编辑器编辑“翻译显示区域”；false: 编辑“OCR 识别区域”
@@ -107,6 +112,7 @@ void reloadOverlay();
 
 // ─── Arka planda çeviri yap ────────────────────────────────────────────────
 static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = false) {
+    if (automaticMode) g_lastTranslateNoChange.store(false, std::memory_order_release);
     if (!automaticMode) {
         std::lock_guard<std::mutex> lk(g_resultMutex);
         g_ocrWords.clear();
@@ -158,6 +164,7 @@ static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = fals
         if (automaticMode && sourceText == g_lastAutoSourceText) {
             g_errorText.clear();
             g_translating = false;
+            g_lastTranslateNoChange.store(true, std::memory_order_release);
             return;
         }
     }
@@ -170,6 +177,7 @@ static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = fals
         g_translatedLines.clear();
         g_errorText.clear();
         g_translating = false;
+        g_lastTranslateNoChange.store(true, std::memory_order_release);
         return;
     }
 
@@ -279,6 +287,7 @@ static void translateWorkerMain(void*) {
             g_errorText = L("OCR Hatası: Ekran görüntüsü alınamadı", "OCR Error: Screenshot could not be captured", "OCR 错误：无法截取屏幕");
         }
         diagLog(what);
+        g_workerOutcome.store(failed ? 2 : 1, std::memory_order_release);
         g_translating = false;
         g_workerBusy.store(false, std::memory_order_release);
     };
@@ -313,9 +322,10 @@ static void translateWorkerMain(void*) {
                                 g_config.displayRegion.w, g_config.displayRegion.h);
     }
 
-    // 画面与上次上传的裁剪图完全一致 → 不再请求手机 OCR/翻译（静止对话时省掉 2~3 秒一轮的无效请求）
+    // 画面与上次上传的裁剪图完全一致 → 不再请求手机 OCR/翻译（静止对话时省掉无效请求）
     const u64 h = fnv1a64(shot.jpegData);
     if (h == g_lastSentHash.load(std::memory_order_acquire)) {
+        g_workerOutcome.store(1, std::memory_order_release); // 画面没变 → 主线程走降频间隔
         stopQuiet(false, "worker skip: frame unchanged");
         return;
     }
@@ -326,7 +336,11 @@ static void translateWorkerMain(void*) {
     doTranslate(std::move(g_lastShot.jpegData), true);
     {
         std::lock_guard<std::mutex> lk(g_resultMutex);
-        diagLog("worker done err=%d lines=%zu", (int)!g_errorText.empty(), g_translatedLines.size());
+        const bool err = !g_errorText.empty();
+        diagLog("worker done err=%d lines=%zu msg=%.80s", (int)err, g_translatedLines.size(), g_errorText.c_str());
+        if (err) g_workerOutcome.store(2, std::memory_order_release);
+        else if (g_lastTranslateNoChange.load(std::memory_order_acquire)) g_workerOutcome.store(1, std::memory_order_release);
+        else g_workerOutcome.store(0, std::memory_order_release);
     }
     g_workerBusy.store(false, std::memory_order_release);
 }
@@ -1339,7 +1353,12 @@ public:
         reapTranslateWorker();
 
         if (g_translating.load() || g_workerBusy.load(std::memory_order_acquire)) return;
-        if (++m_frames < AUTO_CAPTURE_INTERVAL_FRAMES) return;
+        // 自适应间隔：刚翻完立即查下一句(约65ms)；画面/文字没变时降频(约0.5s)；出错快速重试(约0.13s)
+        const int outcome = g_workerOutcome.load(std::memory_order_acquire);
+        const int interval = (outcome == 1) ? AUTO_CAPTURE_INTERVAL_IDLE
+                           : (outcome == 2) ? AUTO_CAPTURE_INTERVAL_ERROR
+                                            : AUTO_CAPTURE_INTERVAL_ACTIVE;
+        if (++m_frames < interval) return;
         m_frames = 0;
         g_translating = true;
         g_workerBusy.store(true, std::memory_order_release);
@@ -1468,7 +1487,7 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.4.0");
+            "by SertAy - 1.4.1");
 
         auto* list = new tsl::elm::List();
 

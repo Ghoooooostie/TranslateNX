@@ -141,6 +141,9 @@ bool Screenshot::maskNormalizedRect(float nx, float ny, float nw, float nh) {
     int lx1 = (int)((nx + nw) * 1280.0f) - baseX;
     int ly1 = (int)((ny + nh) * 720.0f) - baseY;
 
+    // 未与当前裁剪区相交 → 直接返回，省掉解码/重编码（只比较整图坐标）
+    if (lx1 <= 0 || ly1 <= 0 || lx0 >= baseW || ly0 >= baseH) return false;
+
     int imgW = 0, imgH = 0, channels = 0;
     stbi_uc* img = stbi_load_from_memory(jpegData.data(), (int)jpegData.size(), &imgW, &imgH, &channels, 3);
     if (!img) return false;

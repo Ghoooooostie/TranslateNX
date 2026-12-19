@@ -367,7 +367,9 @@ OcrResult runMoeTranslate(std::vector<uint8_t> jpegData, const std::string& base
     cJSON* translatedText = cJSON_GetObjectItemCaseSensitive(root, "translatedText");
     if (cJSON_IsString(sourceText)) result.fullText = sourceText->valuestring;
     if (cJSON_IsString(translatedText)) result.translatedText = translatedText->valuestring;
-    if (result.translatedText.empty()) {
+    // 手机识别到空文本（过场/无字画面）时 translatedText 也会为空：视为“无文字”成功结果，
+    // 交给上层清空显示，而不是报错闪红字。
+    if (result.translatedText.empty() && !result.fullText.empty()) {
         result.errorMsg = "MoeTranslate: 手机未返回译文";
         cJSON_Delete(root);
         return result;
