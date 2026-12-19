@@ -520,6 +520,33 @@ public:
 // ═══════════════════════════════════════════════════════════════════════════
 class HelpGui;
 
+// 给设置页文本项绑定“按 A 弹系统键盘编辑”：修改 field 后立刻存盘并刷新显示。
+// secret=true：只显示 已设置/未设置（API Key）；否则直接显示内容（Base URL / 模型名）。
+static void bindEditableTextItem(tsl::elm::ListItem* item, std::string* field, const char* title, bool secret) {
+    item->setClickListener([item, field, title, secret](u64 keys) -> bool {
+        if (!(keys & HidNpadButton_A)) return false;
+        std::string value;
+        {
+            std::lock_guard<std::mutex> lk(g_resultMutex); // 仅用于避免与后台翻译并发改配置的读写竞争
+            value = *field;
+        }
+        if (ConfigManager::promptKeyboard(title, value)) {
+            {
+                std::lock_guard<std::mutex> lk(g_resultMutex);
+                *field = value;
+            }
+            ConfigManager::save(g_config);
+            if (secret) {
+                item->setValue(value.empty() ? L("Pasif", "None", "未设置") : L("Aktif", "Set", "已设置"));
+                item->setValueColor(value.empty() ? tsl::Color(15, 0, 0, 15) : tsl::Color(0, 15, 0, 15));
+            } else {
+                item->setValue(value.empty() ? L("Boş", "Empty", "空") : value);
+            }
+        }
+        return true;
+    });
+}
+
 class SettingsGui : public tsl::Gui {
     tsl::elm::ListItem* m_ocrApiItem = nullptr;
     tsl::elm::ListItem* m_transApiItem = nullptr;
@@ -688,11 +715,13 @@ public:
         auto* editOcrItem = new tsl::elm::ListItem("OCR.space API Key");
         editOcrItem->setValue(g_config.ocrApiKey.empty() ? L("Pasif", "None", "未设置") : L("Aktif", "Set", "已设置"));
         editOcrItem->setValueColor(g_config.ocrApiKey.empty() ? tsl::Color(15, 0, 0, 15) : tsl::Color(0, 15, 0, 15));
+        bindEditableTextItem(editOcrItem, &g_config.ocrApiKey, "OCR.space API Key", true);
         list->addItem(editOcrItem);
 
         auto* editVisItem = new tsl::elm::ListItem("Google Vision API Key");
         editVisItem->setValue(g_config.visionApiKey.empty() ? L("Pasif", "None", "未设置") : L("Aktif", "Set", "已设置"));
         editVisItem->setValueColor(g_config.visionApiKey.empty() ? tsl::Color(15, 0, 0, 15) : tsl::Color(0, 15, 0, 15));
+        bindEditableTextItem(editVisItem, &g_config.visionApiKey, "Google Vision API Key", true);
         list->addItem(editVisItem);
 
         auto* moeUrlItem = new tsl::elm::ListItem(L("MoeTranslate 手机地址", "MoeTranslate Phone URL", "MoeTranslate 手机地址"));
@@ -716,11 +745,13 @@ public:
         auto* editDeeplItem = new tsl::elm::ListItem("DeepL API Key");
         editDeeplItem->setValue(g_config.deeplApiKey.empty() ? L("Pasif", "None", "未设置") : L("Aktif", "Set", "已设置"));
         editDeeplItem->setValueColor(g_config.deeplApiKey.empty() ? tsl::Color(15, 0, 0, 15) : tsl::Color(0, 15, 0, 15));
+        bindEditableTextItem(editDeeplItem, &g_config.deeplApiKey, "DeepL API Key", true);
         list->addItem(editDeeplItem);
 
         auto* editGoogleTransItem = new tsl::elm::ListItem("Google Cloud API Key");
         editGoogleTransItem->setValue(g_config.googleTransApiKey.empty() ? L("Pasif", "None", "未设置") : L("Aktif", "Set", "已设置"));
         editGoogleTransItem->setValueColor(g_config.googleTransApiKey.empty() ? tsl::Color(15, 0, 0, 15) : tsl::Color(0, 15, 0, 15));
+        bindEditableTextItem(editGoogleTransItem, &g_config.googleTransApiKey, "Google Cloud API Key", true);
         list->addItem(editGoogleTransItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("OPENAI (ÖZEL MODEL)", "OPENAI (CUSTOM MODEL)", "OPENAI（自定义模型）")));
@@ -731,14 +762,17 @@ public:
         bool visOk = !g_config.openaiVisionApiKey.empty() && !g_config.openaiVisionBaseUrl.empty();
         oaiVisKey->setValue(visOk ? L("Aktif", "Set", "已设置") : L("Pasif", "None", "未设置"));
         oaiVisKey->setValueColor(visOk ? tsl::Color(0, 15, 0, 15) : tsl::Color(15, 0, 0, 15));
+        bindEditableTextItem(oaiVisKey, &g_config.openaiVisionApiKey, "Vision API Key", true);
         list->addItem(oaiVisKey);
 
         auto* oaiVisUrl = new tsl::elm::ListItem(L("Vision Base URL", "Vision Base URL", "视觉接口地址"));
         oaiVisUrl->setValue(g_config.openaiVisionBaseUrl.empty() ? L("Boş", "Empty", "空") : g_config.openaiVisionBaseUrl);
+        bindEditableTextItem(oaiVisUrl, &g_config.openaiVisionBaseUrl, "Vision Base URL", false);
         list->addItem(oaiVisUrl);
 
         auto* oaiVis = new tsl::elm::ListItem(L("Vision Model", "Vision Model", "视觉模型名"));
         oaiVis->setValue(g_config.openaiModel.empty() ? L("Boş", "Empty", "空") : g_config.openaiModel);
+        bindEditableTextItem(oaiVis, &g_config.openaiModel, "Vision Model", false);
         list->addItem(oaiVis);
 
         list->addItem(new tsl::elm::CategoryHeader(L("ÇEVİRİ", "TRANSLATE", "翻译模型")));
@@ -747,14 +781,17 @@ public:
         bool transOk = !g_config.openaiTransApiKey.empty() && !g_config.openaiTransBaseUrl.empty();
         oaiTransKey->setValue(transOk ? L("Aktif", "Set", "已设置") : L("Pasif", "None", "未设置"));
         oaiTransKey->setValueColor(transOk ? tsl::Color(0, 15, 0, 15) : tsl::Color(15, 0, 0, 15));
+        bindEditableTextItem(oaiTransKey, &g_config.openaiTransApiKey, "Translate API Key", true);
         list->addItem(oaiTransKey);
 
         auto* oaiTransUrl = new tsl::elm::ListItem(L("Translate Base URL", "Translate Base URL", "翻译接口地址"));
         oaiTransUrl->setValue(g_config.openaiTransBaseUrl.empty() ? L("Boş", "Empty", "空") : g_config.openaiTransBaseUrl);
+        bindEditableTextItem(oaiTransUrl, &g_config.openaiTransBaseUrl, "Translate Base URL", false);
         list->addItem(oaiTransUrl);
 
         auto* oaiTrans = new tsl::elm::ListItem(L("Translate Model", "Translate Model", "翻译模型名"));
         oaiTrans->setValue(g_config.openaiTransModel.empty() ? L("Boş", "Empty", "空") : g_config.openaiTransModel);
+        bindEditableTextItem(oaiTrans, &g_config.openaiTransModel, "Translate Model", false);
         list->addItem(oaiTrans);
 
         frame->setContent(list);
@@ -1509,7 +1546,7 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.4.4");
+            "by SertAy - 1.5.0");
 
         auto* list = new tsl::elm::List();
 
