@@ -82,7 +82,8 @@ struct Config {
 
     // HUD（边玩边翻译常驻顶栏）显示设置
     int           hudFontSize = 26;    // 顶栏字号（14..44）
-    bool          hudBarBg    = true;  // 是否绘制黑色背景框（关掉后只留带阴影的字，背景全透明）
+    bool          hudBarBg    = true;  // 是否绘制黑色背景框（关掉后背景全透明）
+    bool          hudTextShadow = false; // 背景框关掉时是否给文字叠一层黑色阴影（默认关）
 };
 
 // SD:/config/translate/config.ini

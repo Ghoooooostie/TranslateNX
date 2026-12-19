@@ -655,7 +655,7 @@ public:
         });
         list->addItem(fontItem);
 
-        // 黑色背景框 开/关（关闭后背景完全透明，只留带投影的白色文字）
+        // 黑色背景框 开/关（关闭后背景完全透明）
         auto* bgItem = new tsl::elm::ListItem(L("Arka Plan Kutusu", "Background Box", "黑色背景框"));
         bgItem->setValue(g_config.hudBarBg ? L("Açık", "ON", "显示") : L("Kapalı", "OFF", "隐藏"));
         bgItem->setClickListener([bgItem](u64 keys) -> bool {
@@ -668,6 +668,20 @@ public:
             return false;
         });
         list->addItem(bgItem);
+
+        // 文字阴影 开/关（仅黑框关掉时生效；默认关，避免白字下面叠一层黑影）
+        auto* shadowItem = new tsl::elm::ListItem(L("Yazı Gölgesi", "Text Shadow", "文字阴影"));
+        shadowItem->setValue(g_config.hudTextShadow ? L("Açık", "ON", "开") : L("Kapalı", "OFF", "关"));
+        shadowItem->setClickListener([shadowItem](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                g_config.hudTextShadow = !g_config.hudTextShadow;
+                ConfigManager::save(g_config);
+                shadowItem->setValue(g_config.hudTextShadow ? L("Açık", "ON", "开") : L("Kapalı", "OFF", "关"));
+                return true;
+            }
+            return false;
+        });
+        list->addItem(shadowItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("OCR API ANAHTARLARI", "OCR API KEYS", "OCR API 密钥")));
 
@@ -1293,8 +1307,8 @@ public:
             textY = padY;
         }
         for (const auto& line : lines) {
-            if (!barBg) {
-                // 关掉黑框时先画一层黑色投影，保证亮色画面上仍清晰可读
+            // 文字阴影改为可选（hud_text_shadow，默认关）：关黑框时此前固定的 x+2/y+2 投影会显得文字有一层阴影
+            if (!barBg && g_config.hudTextShadow) {
                 renderer->drawString(line, false, textX + 2, textY + (s32)fontSize - 3, fontSize, tsl::Color(0, 0, 0, 15));
             }
             renderer->drawString(line, false, textX, textY + (s32)fontSize - 5, fontSize,
@@ -1495,7 +1509,7 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.4.2");
+            "by SertAy - 1.4.4");
 
         auto* list = new tsl::elm::List();
 

@@ -133,6 +133,8 @@ Config load() {
     if (cfg.hudFontSize > 44) cfg.hudFontSize = 44;
     std::string hbg = iniGet(CONFIG_PATH, "hud_bar_bg");
     if (!hbg.empty()) cfg.hudBarBg = !(hbg == "0" || hbg == "false" || hbg == "no");
+    std::string hts = iniGet(CONFIG_PATH, "hud_text_shadow");
+    if (!hts.empty()) cfg.hudTextShadow = (hts == "1" || hts == "true" || hts == "yes");
 
     if (cfg.srcLang.empty()) cfg.srcLang = "en";
     if (cfg.dstLang.empty()) cfg.dstLang = "tr";
@@ -231,7 +233,7 @@ void save(const Config& cfg) {
                     lkey == "region_h" || lkey == "region_enabled") { continue; }
                 if (lkey == "display_x" || lkey == "display_y" || lkey == "display_w" ||
                     lkey == "display_h" || lkey == "display_enabled") { continue; }
-                if (lkey == "hud_font_size" || lkey == "hud_bar_bg") { continue; }
+                if (lkey == "hud_font_size" || lkey == "hud_bar_bg" || lkey == "hud_text_shadow") { continue; }
             }
             lines.push_back(s);
         }
@@ -281,6 +283,7 @@ void save(const Config& cfg) {
         lines.push_back(std::string("display_enabled=") + (cfg.displayRegion.enabled ? "1" : "0") + "\n");
         lines.push_back("hud_font_size=" + std::to_string(cfg.hudFontSize) + "\n");
         lines.push_back(std::string("hud_bar_bg=") + (cfg.hudBarBg ? "1" : "0") + "\n");
+        lines.push_back(std::string("hud_text_shadow=") + (cfg.hudTextShadow ? "1" : "0") + "\n");
     }
 
     f = fopen(CONFIG_PATH, "w");
