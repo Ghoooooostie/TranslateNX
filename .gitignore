@@ -78,3 +78,6 @@ sys-clk/
 sys-tune/
 .workbuddy/
 .codebuddy/memory/
+
+# WorkBuddy/Miora 任务画布临时文件（非项目资产）
+*.miora
