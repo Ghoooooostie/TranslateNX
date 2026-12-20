@@ -61,7 +61,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "E:/Project/TranslateNX/
 
 ## 4. 其他固定规则
 - 下载新依赖/工具时走 Clash 代理（verge-mihomo `127.0.0.1:7897`）；本地编译不需要代理。
-- `git push` 若被代理拦住：`git -c http.proxy= -c https.proxy= push origin main`。
+- `git push` 默认直连 GitHub 会 `Recv failure: Connection was reset`，**走 Clash 代理**：`git -c http.proxy=http://127.0.0.1:7897 -c https.proxy=http://127.0.0.1:7897 push origin main`（2026-12-20 17:35 已验证成功）。仅当代理本身干扰时才用 `-c http.proxy= -c https.proxy=` 绕过。
 - 崩溃报告目录：`/atmosphere/crash_reports/`（栈）、`/atmosphere/fatal_reports/`（fatal code）；诊断日志 `/switch/TranslateNX_diag.txt`。
 - 用户偏好：不要反复问调试细节，直接扫描/分配/读取/弹出，一次做完。
 
