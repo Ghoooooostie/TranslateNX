@@ -68,9 +68,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "E:/Project/TranslateNX/
 
 ## 5. 自动 Release（GitHub Actions）
 - `.github/workflows/release.yml`：**每次 push 到 main** 自动在 `devkitpro/devkita64` 容器里编译，并把产物更新到 `v<APP_VERSION>` 的 Release（资产 `translate.ovl` + `TranslateNX-v<版本>.zip`），无需手动上传。
-- 版本号来自 `overlay/Makefile` 的 `APP_VERSION`；升版本会生成新 tag，不升则更新同一个 Release（`update_existing: true`）。
+- 版本号来自 `overlay/Makefile` 的 `APP_VERSION`；升版本会生成新 tag，不升则更新同一个 Release（`softprops/action-gh-release@v2` 的 `overwrite_files: true`，**没有** `update_existing` 这个输入，别再写错）。
 - Release 地址：`https://github.com/Ghoooooostie/TranslateNX/releases/tag/v<版本>`。
 - 2026-12-20 已实跑验证：build 与 release 两个 job 全绿；release 资产已生成。
+- 注意：CI 容器（`devkitpro/devkita64:latest`）的 libnx 与本地 `D:/Program_Files/mysys2/opt/devkitpro` 不同版本，**产物字节不同**：CI 版 1,699,896 B / sha256 `08372392…`，本地真机验证版 1,703,992 B / sha256 `6f6b37cb…`（同为 v1.5.3 源码）。源码一致，若要求字节级一致需固定工具链版本。
 - `gh` 操作 GitHub 要走 Clash 代理：`export HTTPS_PROXY=http://127.0.0.1:7897 HTTP_PROXY=http://127.0.0.1:7897`。
 
 ## 6. 变更记录
