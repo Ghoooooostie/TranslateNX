@@ -1,0 +1,90 @@
+name: Build & Release
+
+# 每次 push 到 main 都重新编译并把产物更新到当前版本的 Release。
+# 版本号取自 overlay/Makefile 的 APP_VERSION；升版本即产生新 tag，不升则更新同一个 Release。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          VERSION=$(grep '^APP_VERSION' overlay/Makefile | sed 's/.*:=[[:space:]]*//')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building TranslateNX v$VERSION"
+
+      - name: Build overlay
+        run: |
+          cd overlay
+          make -j$(nproc) DEVKITPRO=/opt/devkitpro
+          test -s translatenx.ovl
+
+      - name: Upload compiled overlay
+        uses: actions/upload-artifact@v4
+        with:
+          name: ovl
+          path: overlay/translatenx.ovl
+          retention-days: 1
+
+      - name: Save version
+        run: echo "${{ steps.ver.outputs.version }}" > version.txt
+
+      - name: Upload version
+        uses: actions/upload-artifact@v4
+        with:
+          name: version
+          path: version.txt
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download overlay
+        uses: actions/download-artifact@v4
+        with:
+          name: ovl
+          path: package/switch/.overlays
+
+      - name: Download version
+        uses: actions/download-artifact@v4
+        with:
+          name: version
+          path: .
+
+      - name: Prepare release assets
+        id: prep
+        run: |
+          VERSION=$(cat version.txt)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          mv package/switch/.overlays/translatenx.ovl package/switch/.overlays/translate.ovl
+          cp package/switch/.overlays/translate.ovl "translate-v${VERSION}.ovl"
+          cd package && zip -r "../TranslateNX-v${VERSION}.zip" switch
+          ls -l ../*.ovl ../*.zip
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.prep.outputs.version }}
+          name: TranslateNX v${{ steps.prep.outputs.version }}
+          update_existing: true
+          generate_release_notes: true
+          body: |
+            Auto-built from commit ${{ github.sha }}.
+            安装：把 `translate.ovl` 放到 `SD:/switch/.overlays/`，或解压 zip 到 SD 卡根。
+          files: |
+            translate-v${{ steps.prep.outputs.version }}.ovl
+            TranslateNX-v${{ steps.prep.outputs.version }}.zip
