@@ -13,7 +13,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 APP_TITLE			:=		TranslateNX
 APP_AUTHOR          :=      switch-translate
-APP_VERSION := 1.5.2
+APP_VERSION := 1.5.3
 
 TARGET		:=	translatenx
 BUILD		:=	build
