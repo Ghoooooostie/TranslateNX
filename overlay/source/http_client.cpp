@@ -98,8 +98,13 @@ HttpResponse postBinary(const std::string& url,
                             const std::vector<uint8_t>& body,
                             const std::vector<std::string>& headers) {
     HttpResponse resp;
-    CURL* curl = curl_easy_init();
+    // HUD 自动翻译每秒请求一次：复用同一个 CURL 句柄（保留连接/DNS 缓存），
+    // 避免每轮 curl_easy_init/cleanup 造成大量小块分配与堆碎片。
+    static CURL* s_reusableCurl = nullptr;
+    if (!s_reusableCurl) s_reusableCurl = curl_easy_init();
+    CURL* curl = s_reusableCurl;
     if (!curl) return resp;
+    curl_easy_reset(curl);
 
     curl_slist* headerList = nullptr;
     configureCurl(curl, url, headers, resp.body, headerList);
@@ -123,7 +128,7 @@ HttpResponse postBinary(const std::string& url,
     }
 
     if (headerList) curl_slist_free_all(headerList);
-    curl_easy_cleanup(curl);
+    // 不 cleanup：句柄常驻，下一轮 curl_easy_reset 复用（保留活连接）
     return resp;
 }
 

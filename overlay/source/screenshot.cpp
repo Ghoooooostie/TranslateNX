@@ -1,4 +1,5 @@
 #include "screenshot.hpp"
+#include "render_sync.hpp"
 #include <switch.h>
 #include <algorithm>
 #include <cstdlib>
@@ -81,10 +82,21 @@ Screenshot capture(int /*quality*/) {
     Screenshot result;
 
     // Ekran görüntüsü servisini başlat (Screen Capture Service)
-    Result rc = capsscInitialize();
-    if (R_FAILED(rc)) {
-        return result;
+    // 服务只打开一次并常驻，避免每轮 capsscInitialize/capsscExit 反复开/关会话造成分配抖动。
+    static bool s_capsscReady = false;
+    if (!s_capsscReady) {
+        Result rcInit = capsscInitialize();
+        if (R_FAILED(rcInit)) {
+            return result;
+        }
+        s_capsscReady = true;
     }
+
+    Result rc = 0;
+
+    // 与主线程渲染互斥：拿同一把显示层锁，覆盖整个 capssc 调用（含 sysmodule 内部异步 VI 操作）；
+    // 锁的生命周期通过把 capssc 调用包进内部作用域来保证——在返回前才释放。
+    tnsync::DisplayLock displayLock;
 
     // JPEG buffer için 512 KB alan ayıralım (1.5 MB sysmodule heap'i için çok büyüktü, OOM/2168-0002 crashine yol açar)
     // 注意：512KB 只是 capssc 的临时接收缓冲，取到实际 JPEG 后立即释放，不长期占用 8MB overlay 堆。
@@ -103,7 +115,6 @@ Screenshot capture(int /*quality*/) {
     
     if (R_FAILED(rc) || jpegSize == 0) {
         result.jpegData.clear();
-        capsscExit();
         return result;
     }
 
@@ -111,7 +122,6 @@ Screenshot capture(int /*quality*/) {
     result.width  = 1280;
     result.height = 720;
 
-    capsscExit();
     return result;
 }
 

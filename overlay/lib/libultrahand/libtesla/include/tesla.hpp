@@ -64,6 +64,7 @@
 
 #include <ultra.hpp>
 #include <switch.h>
+#include "render_sync.hpp"
 #include <arm_neon.h>
 
 #include <strings.h>
@@ -966,6 +967,9 @@ namespace tsl {
 
     inline bool overrideBackButton = false; // for properly overriding the automatic "go back" functionality of KEY_B button presses
     inline bool disableHiding = false; // for manually disabling the hide overlay functionality
+    // HUD 按需渲染：内容未变化时跳过整帧 startFrame/endFrame（framebufferBegin/End → nvFenceWait），
+    // 避免 60fps 持续等待显示层 GPU fence（23.6.0 下长时间运行会随机 2168-0001 / 2347-0004）。
+    inline std::atomic<bool> requestFrameSkip{false};
     inline std::atomic<bool> homeButtonPressedInGame{false}; ///< Set by the background poller when home fires during a game session (disableHiding=true); consumed each frame by the player GUI to release foreground.
 
     // Theme color variable definitions — defined once in tesla.cpp
@@ -13302,6 +13306,27 @@ namespace tsl {
             static std::atomic<bool> notificationCacheNeedsClearing{false};
 
             auto& renderer = gfx::Renderer::get();
+
+            // HUD 渲染节流：内容无变化时把重绘压到最多 10fps（100ms 一帧）。
+            // 不再完全跳帧——完全跳帧时显示层没有新帧，capssc 截屏会失败（“OCR 无法截取屏幕”）。
+            // 同时用 tnsync 标志让主线程渲染与后台 capssc 截屏互斥，避免两者同时操作显示层。
+            if (!promptOnly &&
+                requestFrameSkip.load(std::memory_order_acquire) &&
+                !(notification && notification->isActive()) &&
+                !this->fadeAnimationPlaying()) {
+                static u64 lastRenderTick = 0;
+                const u64 nowTick = svcGetSystemTick();
+                if (lastRenderTick != 0) {
+                    const u64 elapsedNs = armTicksToNs(nowTick - lastRenderTick);
+                    if (elapsedNs < 100'000'000ULL) {
+                        svcSleepThread(100'000'000ULL - elapsedNs);
+                    }
+                }
+                lastRenderTick = svcGetSystemTick();
+            }
+
+            // 与后台 capssc 截屏互斥：拿同一把显示层锁，避免显示层 IPC 竞态导致 2168-0001。
+            tnsync::DisplayLock displayLock;
             renderer.startFrame();
         
             // Handle main UI rendering
@@ -13363,7 +13388,7 @@ namespace tsl {
             }
         
             renderer.endFrame();
-        }
+        } // DisplayLock 析构释放显示层锁
         
         // Calculate transition using ease-in-out curve instead of linear
         float easeInOutCubic(float t) {
@@ -13923,7 +13948,8 @@ namespace tsl {
          */
         void clearScreen() {
             auto& renderer = gfx::Renderer::get();
-            
+
+            tnsync::DisplayLock displayLock;
             renderer.startFrame();
             renderer.clearScreen();
             renderer.endFrame();
@@ -14583,7 +14609,11 @@ namespace tsl {
                     // Read touch before acquiring lock (static = BSS, not stack)
                     static HidTouchScreenState newTouchState;
                     newTouchState = { 0 };
-                    const bool hasTouchNow = hidGetTouchScreenStates(&newTouchState, 1) > 0;
+                    // Power/sleep 按键会触发主线程 hidExit()+hidInitialize() 重初始化；期间本线程若读 HID，
+                    // libnx 会 diagAbortWithResult(NotInitialized) -> 崩溃 2345-0008（crash_reports 15:16）。
+                    // 重初始化窗口内跳过触摸读取即可（hidReinitInProgress 由主循环在 hidExit 前置位）。
+                    const bool hasTouchNow = !hidReinitInProgress.load(std::memory_order_seq_cst)
+                                             && hidGetTouchScreenStates(&newTouchState, 1) > 0;
                     const HidTouchState& currentTouch = newTouchState.touches[0];
 
                     // Swipe detection (uses only local variables, safe outside lock)
@@ -15727,22 +15757,25 @@ namespace tsl {
 
         eventCreate(&shData.comboEvent, false);
 
+        // 8MB overlay 堆内存紧张，但这些后台轮询线程栈不能太小：backgroundEventPoller 会解析通知 JSON，
+        // 原来 0x2000(8KB) 栈在出现通知时会栈溢出，把 DIR* 冲成栈地址，随后 closedir 解引用野指针崩溃
+        // (Data Abort @0x90, crash_reports 15:07)。这里统一放大到 16KB/32KB。
         Thread backgroundHapticsThread;
-        threadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+        threadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x4000, 0x2c, -2);
         threadStart(&backgroundHapticsThread);
 
         Thread backgroundSoundThread;
-        threadCreate(&backgroundSoundThread, impl::backgroundSoundPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+        threadCreate(&backgroundSoundThread, impl::backgroundSoundPoller, nullptr, nullptr, 0x4000, 0x2c, -2);
         threadStart(&backgroundSoundThread);
 
         Thread backgroundEventThread;
-        threadCreate(&backgroundEventThread, impl::backgroundEventPoller, &shData, nullptr, 0x2000, 0x2c, -2);
+        threadCreate(&backgroundEventThread, impl::backgroundEventPoller, &shData, nullptr, 0x8000, 0x2c, -2);
         threadStart(&backgroundEventThread);
 
         // PSC sleep/wake detection — dedicated thread, zero CPU between transitions
         ueventCreate(&sleepStopEvent, true); // auto-clear; used to wake poller on shutdown
         Thread backgroundSleepThread;
-        threadCreate(&backgroundSleepThread, impl::backgroundSleepPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+        threadCreate(&backgroundSleepThread, impl::backgroundSleepPoller, nullptr, nullptr, 0x4000, 0x2c, -2);
         threadStart(&backgroundSleepThread);
         
 

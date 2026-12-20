@@ -47,9 +47,9 @@ static Screenshot        g_lastShot;   // 裁剪后的截图（含 regionX/Y/W/H
 static bool              g_autoMode = false;
 static std::string       g_lastAutoSourceText;
 // 自适应检测间隔（帧）：刚翻完一句马上再查下一句；画面完全没变时降频；出错时也快速重试
-static constexpr int     AUTO_CAPTURE_INTERVAL_ACTIVE = 4;   // ≈65ms
-static constexpr int     AUTO_CAPTURE_INTERVAL_IDLE   = 30;  // ≈0.5s
-static constexpr int     AUTO_CAPTURE_INTERVAL_ERROR  = 8;   // ≈0.13s
+static constexpr int     AUTO_CAPTURE_INTERVAL_ACTIVE = 1;   // ≈100ms (HUD 10fps)
+static constexpr int     AUTO_CAPTURE_INTERVAL_IDLE   = 5;   // ≈0.5s
+static constexpr int     AUTO_CAPTURE_INTERVAL_ERROR  = 2;   // ≈0.2s
 static std::atomic<int>  g_workerOutcome{0};                 // 0=有新结果 1=画面/文字没变 2=出错
 static std::atomic<bool> g_lastTranslateNoChange{false};     // 本轮是否因原文未变而跳过更新
 static std::string       g_selfOverlayPath;    // 当前 .ovl 路径，用于重新拉起自己进入 --hud / --region 模式
@@ -58,9 +58,14 @@ static u64               g_hudStartTick = 0;  // HUD 本次打开时刻（“自
 static bool              g_editDisplayRegion = false; // true: 选区编辑器编辑“翻译显示区域”；false: 编辑“OCR 识别区域”
 
 // 把运行诊断追加到 sdmc:/switch/TranslateNX_diag.txt（排查 HUD 启动/焦点/耗时用）
+// 主线程和 worker 线程都会写：newlib 的 FILE 操作非线程安全，且每次 fopen/fclose 都会
+// malloc/free 一个 FILE + 缓冲区，双线程并发会在 8MB 堆里累积碎片（blocks 从 726 涨到 1130）。
+// 用 spinlock 串行化（POD 原子标志，静态零初始化，可在任何静态对象构造前安全使用）。
+static std::atomic_flag g_diagLock = ATOMIC_FLAG_INIT;
 static void diagLog(const char* fmt, ...) {
+    while (g_diagLock.test_and_set(std::memory_order_acquire)) svcSleepThread(0);
     FILE* f = fopen("sdmc:/switch/TranslateNX_diag.txt", "a");
-    if (!f) return;
+    if (!f) { g_diagLock.clear(std::memory_order_release); return; }
     if (g_diagStartTick != 0) {
         const u64 ms = armTicksToNs(svcGetSystemTick() - g_diagStartTick) / 1000000ULL;
         fprintf(f, "[%llu ms] ", (unsigned long long)ms);
@@ -71,6 +76,7 @@ static void diagLog(const char* fmt, ...) {
     va_end(ap);
     fputc('\n', f);
     fclose(f);
+    g_diagLock.clear(std::memory_order_release);
 }
 
 // 追加堆/进程内存诊断（mallinfo + svcGetInfo）
@@ -275,7 +281,10 @@ static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = fals
 // 且截屏/裁剪（stb 解码+重编码 JPEG）也不再占用主线程。
 static std::atomic<bool> g_workerBusy{false};
 static bool              g_workerThreadAlive = false;
+static bool              g_workerEventCreated = false;
 static Thread            g_workerThread = {};
+static Event             g_workerEvent = {};
+static std::atomic<bool> g_workerQuit{false};
 static std::atomic<u64>  g_lastSentHash{0};   // 上一次真正发给 OCR 的裁剪后 JPEG 哈希（相同画面跳过上传）
 
 static u64 fnv1a64(const std::vector<uint8_t>& data) {
@@ -286,13 +295,7 @@ static u64 fnv1a64(const std::vector<uint8_t>& data) {
 
 static int hudMaxBarHeightPx();
 
-static void reapTranslateWorker() {
-    if (!g_workerThreadAlive) return;
-    if (g_workerBusy.load(std::memory_order_acquire)) return;
-    threadWaitForExit(&g_workerThread);
-    threadClose(&g_workerThread);
-    g_workerThreadAlive = false;
-}
+static void translateWorkerMain(void*);
 
 static void translateWorkerMain(void*) {
     auto stopQuiet = [](bool failed, const char* what) {
@@ -306,13 +309,28 @@ static void translateWorkerMain(void*) {
         g_workerBusy.store(false, std::memory_order_release);
     };
 
-    diagLog("worker start: capture");
-    auto shot = ScreenshotCapture::capture(65);
-    if (shot.jpegData.empty()) {
-        stopQuiet(true, "capture FAILED (empty jpeg)");
+    // 诊断开关：SD 根目录放 translate_nocapture.flag 时跳过截屏（用于隔离 capssc 与主线程渲染冲突）
+    if (FILE* nf = fopen("sdmc:/switch/translate_nocapture.flag", "rb")) {
+        fclose(nf);
+        g_workerOutcome.store(1, std::memory_order_release);
+        g_translating = false;
+        g_workerBusy.store(false, std::memory_order_release);
         return;
     }
-    diagLog("worker captured bytes=%zu", shot.jpegData.size());
+
+    auto shot = ScreenshotCapture::capture(65);
+    if (shot.jpegData.empty()) {
+        static int s_capFails = 0;
+        ++s_capFails;
+        if (s_capFails <= 3 || s_capFails % 30 == 0) {
+            stopQuiet(true, "capture FAILED (empty jpeg)");
+        } else {
+            g_workerOutcome.store(2, std::memory_order_release);
+            g_translating = false;
+            g_workerBusy.store(false, std::memory_order_release);
+        }
+        return;
+    }
 
     // 裁掉自己画的顶部译文条（按当前字号动态计算高度），否则 OCR 会读到顶栏文字自我循环
     const float kHudBarSafeBottom = (float)hudMaxBarHeightPx() / 720.0f;
@@ -346,7 +364,6 @@ static void translateWorkerMain(void*) {
     g_lastSentHash.store(h, std::memory_order_release);
 
     g_lastShot = std::move(shot);
-    diagLog("worker upload bytes=%zu", g_lastShot.jpegData.size());
     doTranslate(std::move(g_lastShot.jpegData), true);
     {
         std::lock_guard<std::mutex> lk(g_resultMutex);
@@ -357,6 +374,57 @@ static void translateWorkerMain(void*) {
         else g_workerOutcome.store(0, std::memory_order_release);
     }
     g_workerBusy.store(false, std::memory_order_release);
+}
+
+// 常驻后台翻译线程：只创建一次，之后每轮通过 UEvent 唤醒执行一次 translateWorkerMain。
+// 之前每轮都 threadCreate + threadClose（约 1 秒一次），长时间运行后主线程会出现
+// nvFenceWait/Instruction Abort 崩溃（crash_reports 15:20、15:32），改为常驻线程规避。
+static void translateWorkerLoop(void*) {
+    for (;;) {
+        eventWait(&g_workerEvent, UINT64_MAX);
+        eventClear(&g_workerEvent);
+        if (g_workerQuit.load(std::memory_order_acquire)) break;
+        if (!g_workerBusy.load(std::memory_order_acquire)) continue;
+        translateWorkerMain(nullptr);
+    }
+}
+
+static bool startTranslateWorker() {
+    if (g_workerThreadAlive) return true;
+    if (!g_workerEventCreated) {
+        eventCreate(&g_workerEvent, false);
+        g_workerQuit.store(false, std::memory_order_release);
+        g_workerEventCreated = true;
+    }
+    static const size_t kStackSizes[] = {0x40000, 0x30000, 0x20000, 0x18000};
+    Result rcCreate = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    Result rcStart  = rcCreate;
+    size_t stackUsed = 0;
+    for (size_t sz : kStackSizes) {
+        rcCreate = threadCreate(&g_workerThread, translateWorkerLoop, nullptr, nullptr, sz, 0x2c, -2);
+        if (R_FAILED(rcCreate)) continue;
+        rcStart = threadStart(&g_workerThread);
+        if (R_SUCCEEDED(rcStart)) { stackUsed = sz; break; }
+        threadClose(&g_workerThread);
+    }
+    if (R_SUCCEEDED(rcCreate) && R_SUCCEEDED(rcStart)) {
+        g_workerThreadAlive = true;
+        diagLog("worker spawn OK stack=%zu (persistent)", stackUsed);
+        return true;
+    }
+    diagLog("worker spawn FAILED create=0x%08x(m=%u d=%u) start=0x%08x(m=%u d=%u)",
+            (unsigned)rcCreate, (unsigned)R_MODULE(rcCreate), (unsigned)R_DESCRIPTION(rcCreate),
+            (unsigned)rcStart, (unsigned)R_MODULE(rcStart), (unsigned)R_DESCRIPTION(rcStart));
+    return false;
+}
+
+static void stopTranslateWorker() {
+    if (!g_workerThreadAlive) return;
+    g_workerQuit.store(true, std::memory_order_release);
+    eventFire(&g_workerEvent);
+    threadWaitForExit(&g_workerThread);
+    threadClose(&g_workerThread);
+    g_workerThreadAlive = false;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1504,9 +1572,9 @@ public:
                 ? armTicksToNs(svcGetSystemTick() - g_hudStartTick) / 1000000ULL
                 : 0;
             if (elapsedMs >= INTRO_HINT_MS) {
-                return; // 已 clearScreen，保持全透明（按 [-] 仍可退出）
+                return; // 已 clearScreen，保持全透明（按 [-] + L + R 仍可退出）
             }
-            lines.push_back(L("Otomatik çeviri açık · [-] ile çık", "Auto translation on · press [-] to stop", "自动翻译已开启 · 按 [-] 退出"));
+            lines.push_back(L("Otomatik çeviri açık · [-] + L + R ile çık", "Auto translation on · press [-] + L + R to stop", "自动翻译已开启 · 按 [-] + L + R 退出"));
         }
         if (truncated && !lines.empty()) {
             lines.back() += "...";
@@ -1583,19 +1651,50 @@ public:
         if (s_frame == 1) {
             diagLog("update first frame fg=%d", (int)ult::currentForeground.load(std::memory_order_acquire));
         }
+        // 每 5 秒记录一次堆/内存快照（10fps 节流下不能用帧数计数）
+        {
+            static u64 s_lastTickLog = 0;
+            const u64 nowTick = svcGetSystemTick();
+            if (s_lastTickLog == 0 || armTicksToNs(nowTick - s_lastTickLog) >= 5'000'000'000ULL) {
+                s_lastTickLog = nowTick;
+                diagHeap("hud tick");
+                diagLog("hud tick frames=%d", s_frame);
+            }
+        }
 
         // libtesla 显示 overlay 时会 requestForeground(true) 抢走游戏输入；
-        // 一旦发现焦点被抢回就立刻还给游戏，并周期性重新压实（防止截屏/系统事件后系统把焦点又给回 overlay）。
+        // 一旦发现焦点被抢回就立刻还给游戏（不再每 15 帧盲目重设，避免频繁焦点切换）。
         if (ult::currentForeground.load(std::memory_order_acquire)) {
             diagLog("fg stolen by overlay -> release to game (frame=%d)", s_frame);
             tsl::hlp::requestForeground(false);
-        } else if (s_frame % 15 == 0) {
-            tsl::hlp::requestForeground(false);
+        }
+
+        // 按需渲染：只有译文/错误/开场提示内容变化时才重绘一帧。
+        // 若一直 60fps 调 Renderer::startFrame/endFrame，会每帧在 framebufferBegin/End → nvFenceWait
+        // 等显示层 GPU fence，23.6.0 上运行 1~4 分钟后主线程会随机 2168-0001（Instruction Abort）。
+        {
+            std::string sig;
+            {
+                std::lock_guard<std::mutex> lk(g_resultMutex);
+                sig = g_errorText;
+                sig.push_back('\x1f');
+                for (const auto& l : g_translatedLines) { sig += l; sig.push_back('\x1e'); }
+            }
+            const u64 elapsedMs = (g_hudStartTick != 0)
+                ? armTicksToNs(svcGetSystemTick() - g_hudStartTick) / 1000000ULL : 0;
+            if (elapsedMs < 3400) sig += "|intro";
+            static std::string s_lastSig;
+            if (sig != s_lastSig) {
+                s_lastSig = sig;
+                tsl::requestFrameSkip.store(false, std::memory_order_release);
+                // 译文变化后清一次字形缓存，避免多轮翻译的汉字位图不断累积、堆碎片增长
+                tsl::clearGlyphCacheNow.store(true, std::memory_order_release);
+            } else {
+                tsl::requestFrameSkip.store(g_autoMode, std::memory_order_release);
+            }
         }
 
         if (!g_autoMode) return;
-
-        reapTranslateWorker();
 
         static int s_spawnFails = 0;
         static int s_spawnCooldown = 0;
@@ -1608,56 +1707,25 @@ public:
                                             : AUTO_CAPTURE_INTERVAL_ACTIVE;
         if (++m_frames < interval) return;
         m_frames = 0;
+        if (!g_workerThreadAlive && !startTranslateWorker()) {
+            ++s_spawnFails;
+            s_spawnCooldown = 60;
+            return;
+        }
         g_translating = true;
         g_workerBusy.store(true, std::memory_order_release);
-
-        // 后台线程自己完成：截屏 → 裁掉顶栏/裁剪识别区域 → 与上一帧比对（相同则跳过上传）→ OCR/翻译
-        // 8MB overlay 堆比较紧，栈从大到小试（512K 在系统更新后 8MB 堆下分配失败）
-        Result rcCreate = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-        Result rcStart  = rcCreate;
-        size_t stackUsed = 0;
-        static const size_t kStackSizes[] = {0x40000, 0x30000, 0x20000, 0x18000};
-        for (size_t sz : kStackSizes) {
-            rcCreate = threadCreate(&g_workerThread, translateWorkerMain, nullptr, nullptr, sz, 0x2c, -2);
-            if (R_FAILED(rcCreate)) continue;
-            rcStart = threadStart(&g_workerThread);
-            if (R_SUCCEEDED(rcStart)) { stackUsed = sz; break; }
-            threadClose(&g_workerThread);
-        }
-        if (R_SUCCEEDED(rcCreate) && R_SUCCEEDED(rcStart)) {
-            g_workerThreadAlive = true;
-            static size_t s_lastLoggedStack = 0;
-            if (s_lastLoggedStack != stackUsed) { s_lastLoggedStack = stackUsed; diagLog("worker spawn OK stack=%zu", stackUsed); }
-        } else {
-            g_workerBusy.store(false, std::memory_order_release);
-            g_translating = false;
-            ++s_spawnFails;
-            s_spawnCooldown = 60; // 失败后降频重试（约 1 秒），不要每 65ms 狂刷
-            if (s_spawnFails <= 3 || s_spawnFails % 20 == 0) {
-                u64 freeThreads = 0, totalMem = 0, usedMem = 0, usedNonSys = 0, totalNonSys = 0;
-                svcGetInfo(&freeThreads, InfoType_FreeThreadCount, CUR_PROCESS_HANDLE, 0);
-                svcGetInfo(&totalMem, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-                svcGetInfo(&usedMem, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-                svcGetInfo(&totalNonSys, InfoType_TotalNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
-                svcGetInfo(&usedNonSys, InfoType_UsedNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
-                struct mallinfo mi = mallinfo();
-                diagLog("worker spawn FAILED n=%d create=0x%08x(m=%u d=%u) start=0x%08x(m=%u d=%u) freeThreads=%llu mem=%llu/%llu nonSys=%llu/%llu heap(arena=%zu used=%zu free=%zu blocks=%zu top=%zu)",
-                        s_spawnFails,
-                        (unsigned)rcCreate, (unsigned)R_MODULE(rcCreate), (unsigned)R_DESCRIPTION(rcCreate),
-                        (unsigned)rcStart, (unsigned)R_MODULE(rcStart), (unsigned)R_DESCRIPTION(rcStart),
-                        (unsigned long long)freeThreads,
-                        (unsigned long long)usedMem, (unsigned long long)totalMem,
-                        (unsigned long long)usedNonSys, (unsigned long long)totalNonSys,
-                        mi.arena, mi.uordblks, mi.fordblks, mi.ordblks, mi.keepcost);
-            }
-        }
+        eventFire(&g_workerEvent);
     }
 
-    // 按减号退出自动翻译并关闭当前 Overlay；游戏里的 B 键只吞掉，不能把浮层关掉。
-    bool handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
-        if (keysDown & HidNpadButton_Minus) {
+    // 退出自动翻译：[ - ] + L + R 同时按（单按 - 在游戏里常被用到，会把 overlay 误关掉并触发 ovlloader 重载异常）。
+    // 游戏里的 B 键只吞掉，不能把浮层关掉。
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        if ((keysDown & HidNpadButton_Minus) &&
+            ((keysHeld & (HidNpadButton_L | HidNpadButton_R)) == (HidNpadButton_L | HidNpadButton_R))) {
+            diagLog("HUD exit combo pressed");
             g_autoMode = false;
             g_translating = false;
+            tsl::requestFrameSkip.store(false, std::memory_order_release);
             tsl::Overlay::get()->close();
             return true;
         }
@@ -2137,12 +2205,15 @@ public:
     }
 
     void exitServices() override {
+        diagLog("HUD exitServices enter");
         // 退出时等后台翻译线程收尾再清理 curl，避免线程仍在请求时释放共享状态
         for (int i = 0; i < 400 && g_workerBusy.load(std::memory_order_acquire); i++) {
             svcSleepThread(10'000'000ULL); // 最多等 4 秒
         }
-        reapTranslateWorker();
+        stopTranslateWorker();
+        if (g_workerEventCreated) { eventClose(&g_workerEvent); g_workerEventCreated = false; }
         HttpClient::cleanup();
+        diagLog("HUD exitServices done");
     }
 
     std::unique_ptr<tsl::Gui> loadInitialGui() override {
@@ -2150,6 +2221,12 @@ public:
         g_config = ConfigManager::load();
         ult::useHapticFeedback = false;
         tsl::overrideBackButton = true; // B 不再触发 libtesla 的 goBack/关闭 overlay，只能由 [-] 退出
+        // HUD 模式禁止任何会隐藏/关闭/重载 overlay 的路径（Home 键、快速启动组合键、边缘滑动），
+        // 否则主线程提前退出会让 nx-ovlloader 卸载 NRO，而常驻 worker/后台线程仍在运行，
+        // 出现 2168-0001 Instruction Abort + 2347-0004。
+        tsl::disableHiding = true;
+        ult::useSwipeToOpen = false;
+        ult::useLaunchCombos = false;
         g_autoMode = true;
         resetTranslationState();
         g_translating = false;
@@ -2187,14 +2264,26 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--displayregion") == 0) displayRegionMode = true;
     }
 
-    // 启动诊断：每次启动覆盖写 diag 文件，记录模式与参数（便于确认 --hud / 快捷键启动是否生效）
-    if (FILE* df = fopen("sdmc:/switch/TranslateNX_diag.txt", "w")) {
-        fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d display=%d self=%s\n",
-                argc, (int)hudMode, (int)regionMode, (int)displayRegionMode, g_selfOverlayPath.c_str());
-        for (int i = 0; i < argc && i < 12; i++) {
-            fprintf(df, "argv[%d]=%s\n", i, argv[i] ? argv[i] : "(null)");
+    // 启动诊断：追加写 diag 文件（超过 512KB 轮转为 .old），保留上一次崩溃前的最后日志便于定位
+    {
+        static const char* kDiagPath = "sdmc:/switch/TranslateNX_diag.txt";
+        if (FILE* chk = fopen(kDiagPath, "rb")) {
+            fseek(chk, 0, SEEK_END);
+            long sz = ftell(chk);
+            fclose(chk);
+            if (sz > 512 * 1024) {
+                remove("sdmc:/switch/TranslateNX_diag.old.txt");
+                rename(kDiagPath, "sdmc:/switch/TranslateNX_diag.old.txt");
+            }
         }
-        fclose(df);
+        if (FILE* df = fopen(kDiagPath, "a")) {
+            fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d display=%d self=%s\n",
+                    argc, (int)hudMode, (int)regionMode, (int)displayRegionMode, g_selfOverlayPath.c_str());
+            for (int i = 0; i < argc && i < 12; i++) {
+                fprintf(df, "argv[%d]=%s\n", i, argv[i] ? argv[i] : "(null)");
+            }
+            fclose(df);
+        }
     }
     diagLog("main entered");
 
@@ -2209,7 +2298,9 @@ int main(int argc, char **argv) {
             g_editDisplayRegion = displayRegionMode;
             return tsl::loop<RegionEditorOverlay>(argc, argv);
         }
-        return tsl::loop<HudOverlay>(argc, argv);
+        const int hudRc = tsl::loop<HudOverlay>(argc, argv);
+        diagLog("HUD loop returned rc=%d", hudRc);
+        return hudRc;
     }
 
     return tsl::loop<TranslateOverlay>(argc, argv);
