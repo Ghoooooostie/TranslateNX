@@ -80,7 +80,7 @@ jobs:
         with:
           tag_name: v${{ steps.prep.outputs.version }}
           name: TranslateNX v${{ steps.prep.outputs.version }}
-          update_existing: true
+          overwrite_files: true
           generate_release_notes: true
           body: |
             Auto-built from commit ${{ github.sha }}.
