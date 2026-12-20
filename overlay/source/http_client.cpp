@@ -38,7 +38,21 @@ static void configureCurl(CURL* curl, const std::string& url,
 namespace HttpClient {
 
 void init() {
-    socketInitializeDefault();
+    // 8MB overlay 堆很紧张：libnx 默认 SocketInitConfig 会从堆里划走约 2.1MB 传输内存
+    // （(0x40000+0x40000+0x2400+0xA500) 页对齐 × sb_efficiency 4）。
+    // 本应用只发小的 OCR 裁剪图和收少量 JSON，改用小缓冲（传输内存约 180KB），省出约 2MB。
+    static const SocketInitConfig kSmallSockCfg = {
+        .tcp_tx_buf_size     = 0x8000,
+        .tcp_rx_buf_size     = 0x8000,
+        .tcp_tx_buf_max_size = 0x10000,
+        .tcp_rx_buf_max_size = 0x10000,
+        .udp_tx_buf_size     = 0x2400,
+        .udp_rx_buf_size     = 0xA500,
+        .sb_efficiency       = 1,
+        .num_bsd_sessions    = 1,
+        .bsd_service_type    = BsdServiceType_User,
+    };
+    socketInitialize(&kSmallSockCfg);
     curl_global_init(CURL_GLOBAL_ALL);
 }
 

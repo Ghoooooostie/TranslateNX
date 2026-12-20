@@ -19,6 +19,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <cctype>
+#include <malloc.h>
 #include <switch.h>
 
 // ─── Global durum ─────────────────────────────────────────────────────────
@@ -70,6 +71,17 @@ static void diagLog(const char* fmt, ...) {
     va_end(ap);
     fputc('\n', f);
     fclose(f);
+}
+
+// 追加堆/进程内存诊断（mallinfo + svcGetInfo）
+static void diagHeap(const char* tag) {
+    struct mallinfo mi = mallinfo();
+    u64 usedMem = 0, totalMem = 0;
+    svcGetInfo(&usedMem, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&totalMem, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    diagLog("%s heap(arena=%zu used=%zu free=%zu blocks=%zu top=%zu) mem=%llu/%llu",
+            tag, mi.arena, mi.uordblks, mi.fordblks, mi.ordblks, mi.keepcost,
+            (unsigned long long)usedMem, (unsigned long long)totalMem);
 }
 
 // 解析当前 overlay 自身的 .ovl 路径：UltraHand 启动 overlay 时 argv[0] 为文件名。
@@ -1558,6 +1570,7 @@ public:
                 (unsigned)tsl::cfg::FramebufferWidth, (unsigned)tsl::cfg::FramebufferHeight,
                 (unsigned)ult::DefaultFramebufferWidth,
                 (int)ult::currentForeground.load(std::memory_order_acquire));
+        diagHeap("HUD createUI");
         auto* drawer = new AutoTranslationElement();
         drawer->setBoundaries(0, 0, 1280, 720);
         return drawer;
@@ -1584,6 +1597,9 @@ public:
 
         reapTranslateWorker();
 
+        static int s_spawnFails = 0;
+        static int s_spawnCooldown = 0;
+        if (s_spawnCooldown > 0) { --s_spawnCooldown; return; }
         if (g_translating.load() || g_workerBusy.load(std::memory_order_acquire)) return;
         // 自适应间隔：刚翻完立即查下一句(约65ms)；画面/文字没变时降频(约0.5s)；出错快速重试(约0.13s)
         const int outcome = g_workerOutcome.load(std::memory_order_acquire);
@@ -1596,13 +1612,44 @@ public:
         g_workerBusy.store(true, std::memory_order_release);
 
         // 后台线程自己完成：截屏 → 裁掉顶栏/裁剪识别区域 → 与上一帧比对（相同则跳过上传）→ OCR/翻译
-        if (R_SUCCEEDED(threadCreate(&g_workerThread, translateWorkerMain, nullptr, nullptr, 0x80000, 0x2c, -2))
-                && R_SUCCEEDED(threadStart(&g_workerThread))) {
+        // 8MB overlay 堆比较紧，栈从大到小试（512K 在系统更新后 8MB 堆下分配失败）
+        Result rcCreate = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        Result rcStart  = rcCreate;
+        size_t stackUsed = 0;
+        static const size_t kStackSizes[] = {0x40000, 0x30000, 0x20000, 0x18000};
+        for (size_t sz : kStackSizes) {
+            rcCreate = threadCreate(&g_workerThread, translateWorkerMain, nullptr, nullptr, sz, 0x2c, -2);
+            if (R_FAILED(rcCreate)) continue;
+            rcStart = threadStart(&g_workerThread);
+            if (R_SUCCEEDED(rcStart)) { stackUsed = sz; break; }
+            threadClose(&g_workerThread);
+        }
+        if (R_SUCCEEDED(rcCreate) && R_SUCCEEDED(rcStart)) {
             g_workerThreadAlive = true;
+            static size_t s_lastLoggedStack = 0;
+            if (s_lastLoggedStack != stackUsed) { s_lastLoggedStack = stackUsed; diagLog("worker spawn OK stack=%zu", stackUsed); }
         } else {
             g_workerBusy.store(false, std::memory_order_release);
             g_translating = false;
-            diagLog("worker spawn FAILED");
+            ++s_spawnFails;
+            s_spawnCooldown = 60; // 失败后降频重试（约 1 秒），不要每 65ms 狂刷
+            if (s_spawnFails <= 3 || s_spawnFails % 20 == 0) {
+                u64 freeThreads = 0, totalMem = 0, usedMem = 0, usedNonSys = 0, totalNonSys = 0;
+                svcGetInfo(&freeThreads, InfoType_FreeThreadCount, CUR_PROCESS_HANDLE, 0);
+                svcGetInfo(&totalMem, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+                svcGetInfo(&usedMem, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+                svcGetInfo(&totalNonSys, InfoType_TotalNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
+                svcGetInfo(&usedNonSys, InfoType_UsedNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
+                struct mallinfo mi = mallinfo();
+                diagLog("worker spawn FAILED n=%d create=0x%08x(m=%u d=%u) start=0x%08x(m=%u d=%u) freeThreads=%llu mem=%llu/%llu nonSys=%llu/%llu heap(arena=%zu used=%zu free=%zu blocks=%zu top=%zu)",
+                        s_spawnFails,
+                        (unsigned)rcCreate, (unsigned)R_MODULE(rcCreate), (unsigned)R_DESCRIPTION(rcCreate),
+                        (unsigned)rcStart, (unsigned)R_MODULE(rcStart), (unsigned)R_DESCRIPTION(rcStart),
+                        (unsigned long long)freeThreads,
+                        (unsigned long long)usedMem, (unsigned long long)totalMem,
+                        (unsigned long long)usedNonSys, (unsigned long long)totalNonSys,
+                        mi.arena, mi.uordblks, mi.fordblks, mi.ordblks, mi.keepcost);
+            }
         }
     }
 
@@ -1719,7 +1766,7 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.5.1");
+            "by SertAy - 1.5.2");
 
         auto* list = new tsl::elm::List();
 
@@ -2083,8 +2130,10 @@ public:
 class HudOverlay : public tsl::Overlay {
 public:
     void initServices() override {
+        diagHeap("hud initServices(before)");
         HttpClient::init();
         g_config = ConfigManager::load();
+        diagHeap("hud initServices(after)");
     }
 
     void exitServices() override {
@@ -2097,6 +2146,7 @@ public:
     }
 
     std::unique_ptr<tsl::Gui> loadInitialGui() override {
+        diagHeap("hud loadInitialGui");
         g_config = ConfigManager::load();
         ult::useHapticFeedback = false;
         tsl::overrideBackButton = true; // B 不再触发 libtesla 的 goBack/关闭 overlay，只能由 [-] 退出
