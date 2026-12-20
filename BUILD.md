@@ -2,6 +2,7 @@
 
 > 用户要求：把编译环境固定记录下来，不要再每次重新找工具链、重复踩同样的坑。
 > 本文件是**唯一权威的构建说明**；`.workbuddy/memory/MEMORY.md` 里也放了精简版。
+> `ocr_api=moe`（手机 MoeTranslate 局域网 OCR/翻译）的配置见 `MOE_SETUP.md`。
 
 ## 1. 唯一正确的编译命令
 
