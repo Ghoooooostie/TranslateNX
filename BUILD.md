@@ -66,5 +66,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "E:/Project/TranslateNX/
 - 崩溃报告目录：`/atmosphere/crash_reports/`（栈）、`/atmosphere/fatal_reports/`（fatal code）；诊断日志 `/switch/TranslateNX_diag.txt`。
 - 用户偏好：不要反复问调试细节，直接扫描/分配/读取/弹出，一次做完。
 
-## 5. 变更记录
+## 5. 自动 Release（GitHub Actions）
+- `.github/workflows/release.yml`：**每次 push 到 main** 自动在 `devkitpro/devkita64` 容器里编译，并把产物更新到 `v<APP_VERSION>` 的 Release（资产 `translate.ovl` + `TranslateNX-v<版本>.zip`），无需手动上传。
+- 版本号来自 `overlay/Makefile` 的 `APP_VERSION`；升版本会生成新 tag，不升则更新同一个 Release（`update_existing: true`）。
+- Release 地址：`https://github.com/Ghoooooostie/TranslateNX/releases/tag/v<版本>`。
+- 2026-12-20 已实跑验证：build 与 release 两个 job 全绿；release 资产已生成。
+- `gh` 操作 GitHub 要走 Clash 代理：`export HTTPS_PROXY=http://127.0.0.1:7897 HTTP_PROXY=http://127.0.0.1:7897`。
+
+## 6. 变更记录
 - 2026-12-20：完整工具链定位为 `D:/Program_Files/mysys2/opt/devkitpro`；修正 `svcYield`；编译通过产物 `translatenx.ovl` 1,703,992 B，sha256 `b615f9c4b28089a6b2d89bc5869bfc34406bd107cc2d61bf9f6eee54caa39783`（含显示层 mutex 与 diagLog spinlock 修复，待上传验证）。

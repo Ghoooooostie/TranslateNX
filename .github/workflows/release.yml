@@ -71,7 +71,7 @@ jobs:
           VERSION=$(cat version.txt)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           mv package/switch/.overlays/translatenx.ovl package/switch/.overlays/translate.ovl
-          cp package/switch/.overlays/translate.ovl "translate-v${VERSION}.ovl"
+          cp package/switch/.overlays/translate.ovl "translate.ovl"
           cd package && zip -r "../TranslateNX-v${VERSION}.zip" switch
           ls -l ../*.ovl ../*.zip
 
@@ -86,5 +86,5 @@ jobs:
             Auto-built from commit ${{ github.sha }}.
             安装：把 `translate.ovl` 放到 `SD:/switch/.overlays/`，或解压 zip 到 SD 卡根。
           files: |
-            translate-v${{ steps.prep.outputs.version }}.ovl
+            translate.ovl
             TranslateNX-v${{ steps.prep.outputs.version }}.zip
