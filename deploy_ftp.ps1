@@ -5,7 +5,7 @@ try { Remove-Item $log -ErrorAction SilentlyContinue } catch {}
 "=== deploy start $(Get-Date) ===" | Out-File -Encoding ascii $log
 
 $localPath  = "e:\Project\TranslateNX\overlay\translatenx.ovl"
-$ip = "192.168.1.6"; $port = 21
+$ip = "192.168.1.7"; $port = 21
 
 # Build the Chinese dir name "1. SD卡:" from explicit UTF-8 bytes to avoid script file encoding issues
 $bytes = [byte[]]@(0x31,0x2E,0x20,0x53,0x44,0xE5,0x8D,0xA1,0x3A)  # "1. SD卡:"
@@ -36,7 +36,7 @@ function FtpReq($path, $method) {
     $req = [System.Net.FtpWebRequest]::Create($uri)
     $req.Method = $method
     $req.UseBinary = $true
-    $req.UsePassive = $true
+    $req.UsePassive = $false
     $req.Credentials = New-Object System.Net.NetworkCredential("anonymous","")
     $req.KeepAlive = $false
     return $req

@@ -135,6 +135,15 @@ Config load() {
     if (!hbg.empty()) cfg.hudBarBg = !(hbg == "0" || hbg == "false" || hbg == "no");
     std::string hts = iniGet(CONFIG_PATH, "hud_text_shadow");
     if (!hts.empty()) cfg.hudTextShadow = (hts == "1" || hts == "true" || hts == "yes");
+    std::string heg = iniGet(CONFIG_PATH, "hud_empty_grace_ms");
+    if (!heg.empty()) cfg.hudEmptyGraceMs = atoi(heg.c_str());
+    if (cfg.hudEmptyGraceMs < 0) cfg.hudEmptyGraceMs = 0;
+    if (cfg.hudEmptyGraceMs > 60000) cfg.hudEmptyGraceMs = 60000;
+    std::string hec = iniGet(CONFIG_PATH, "hud_exit_combo");
+    if (!hec.empty()) {
+        unsigned long long v = strtoull(hec.c_str(), nullptr, 0);
+        if (v != 0) cfg.hudExitCombo = (u64)v;
+    }
 
     if (cfg.srcLang.empty()) cfg.srcLang = "en";
     if (cfg.dstLang.empty()) cfg.dstLang = "tr";
@@ -233,7 +242,8 @@ void save(const Config& cfg) {
                     lkey == "region_h" || lkey == "region_enabled") { continue; }
                 if (lkey == "display_x" || lkey == "display_y" || lkey == "display_w" ||
                     lkey == "display_h" || lkey == "display_enabled") { continue; }
-                if (lkey == "hud_font_size" || lkey == "hud_bar_bg" || lkey == "hud_text_shadow") { continue; }
+                if (lkey == "hud_font_size" || lkey == "hud_bar_bg" || lkey == "hud_text_shadow" ||
+                    lkey == "hud_empty_grace_ms" || lkey == "hud_exit_combo") { continue; }
             }
             lines.push_back(s);
         }
@@ -284,6 +294,8 @@ void save(const Config& cfg) {
         lines.push_back("hud_font_size=" + std::to_string(cfg.hudFontSize) + "\n");
         lines.push_back(std::string("hud_bar_bg=") + (cfg.hudBarBg ? "1" : "0") + "\n");
         lines.push_back(std::string("hud_text_shadow=") + (cfg.hudTextShadow ? "1" : "0") + "\n");
+        lines.push_back("hud_empty_grace_ms=" + std::to_string(cfg.hudEmptyGraceMs) + "\n");
+        lines.push_back("hud_exit_combo=" + std::to_string((unsigned long long)cfg.hudExitCombo) + "\n");
     }
 
     f = fopen(CONFIG_PATH, "w");

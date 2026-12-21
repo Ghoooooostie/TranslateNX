@@ -1,5 +1,7 @@
 #pragma once
 #include <string>
+#include <cstdint>
+#include <switch.h>
 
 enum class OcrApi {
     OcrSpace,
@@ -84,6 +86,13 @@ struct Config {
     int           hudFontSize = 26;    // 顶栏字号（14..44）
     bool          hudBarBg    = true;  // 是否绘制黑色背景框（关掉后背景全透明）
     bool          hudTextShadow = false; // 背景框关掉时是否给文字叠一层黑色阴影（默认关）
+    // 空译文宽限期（毫秒）：手机偶发返回空译文时，保留上一条译文的时长。
+    // 0 = 永不自动清空（一直保留上一条，直到收到新的非空译文）；否则 1000..60000。
+    int           hudEmptyGraceMs = 8000;
+
+    // 退出自动翻译（HUD）的组合键位掩码（HidNpadButton 位或）。
+    // 在设置页「退出组合键」里按 A 进入录制后按键修改；默认 [-] + L + R。
+    u64           hudExitCombo = HidNpadButton_Minus | HidNpadButton_L | HidNpadButton_R;
 };
 
 // SD:/config/translate/config.ini

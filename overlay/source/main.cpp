@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+extern "C" void* sbrk(intptr_t increment);
 #include <cctype>
 #include <malloc.h>
 #include <switch.h>
@@ -52,6 +53,9 @@ static constexpr int     AUTO_CAPTURE_INTERVAL_IDLE   = 5;   // ≈0.5s
 static constexpr int     AUTO_CAPTURE_INTERVAL_ERROR  = 2;   // ≈0.2s
 static std::atomic<int>  g_workerOutcome{0};                 // 0=有新结果 1=画面/文字没变 2=出错
 static std::atomic<bool> g_lastTranslateNoChange{false};     // 本轮是否因原文未变而跳过更新
+// 手机端偶发返回空译文（OCR 抖动/在线源超时/预翻译未命中），此时不应立刻抹掉上一条译文。
+// 记录上次显示非空译文的时刻；宽限期由 g_config.hudEmptyGraceMs 控制（0=永不自动清空）。
+static u64               g_lastNonEmptyTranslationTick = 0;
 static std::string       g_selfOverlayPath;    // 当前 .ovl 路径，用于重新拉起自己进入 --hud / --region 模式
 static u64               g_diagStartTick = 0;
 static u64               g_hudStartTick = 0;  // HUD 本次打开时刻（“自动翻译已开启”提示只显示一次）
@@ -85,8 +89,8 @@ static void diagHeap(const char* tag) {
     u64 usedMem = 0, totalMem = 0;
     svcGetInfo(&usedMem, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&totalMem, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-    diagLog("%s heap(arena=%zu used=%zu free=%zu blocks=%zu top=%zu) mem=%llu/%llu",
-            tag, mi.arena, mi.uordblks, mi.fordblks, mi.ordblks, mi.keepcost,
+    diagLog("%s heap(arena=%zu used=%zu free=%zu blocks=%zu top=%zu brk=%p) mem=%llu/%llu",
+            tag, mi.arena, mi.uordblks, mi.fordblks, mi.ordblks, mi.keepcost, sbrk(0),
             (unsigned long long)usedMem, (unsigned long long)totalMem);
 }
 
@@ -194,7 +198,15 @@ static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = fals
         g_lastAutoSourceText.clear();
         g_originalText.clear();
         g_ocrWords = ocr.words;
-        g_translatedLines.clear();
+        // 空译文宽限期由设置项 hud_empty_grace_ms 控制：
+        // 0 = 永不自动清空（一直保留上一条译文）；>0 = 该毫秒数内保留，超期才清空（真·无字过场画面才隐藏）。
+        const u64 graceMs = (u64)g_config.hudEmptyGraceMs;
+        const u64 elapsedMs = (g_lastNonEmptyTranslationTick != 0)
+            ? armTicksToNs(svcGetSystemTick() - g_lastNonEmptyTranslationTick) / 1000000ULL
+            : UINT64_MAX;
+        if (graceMs == 0 || elapsedMs >= graceMs) {
+            g_translatedLines.clear();
+        }
         g_errorText.clear();
         g_translating = false;
         g_lastTranslateNoChange.store(true, std::memory_order_release);
@@ -207,8 +219,12 @@ static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = fals
         g_originalText = sourceText;
         g_ocrWords = ocr.words;
         g_translatedLines = splitRemoteTranslation(ocr.translatedText);
+        if (!g_translatedLines.empty()) g_lastNonEmptyTranslationTick = svcGetSystemTick();
         g_errorText.clear();
         g_translating = false;
+        diagLog("moe result srcLen=%zu trLen=%zu lines=%zu src=%.120s tr=%.200s",
+                sourceText.size(), ocr.translatedText.size(), g_translatedLines.size(),
+                sourceText.c_str(), ocr.translatedText.c_str());
         return;
     }
 
@@ -268,6 +284,7 @@ static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = fals
     if (tr.success) {
         if (automaticMode) g_lastAutoSourceText = sourceText;
         g_translatedLines = tr.translatedLines;
+        if (!g_translatedLines.empty()) g_lastNonEmptyTranslationTick = svcGetSystemTick();
         g_errorText.clear();
     } else {
         g_errorText = tr.errorMsg;
@@ -319,9 +336,12 @@ static void translateWorkerMain(void*) {
     }
 
     auto shot = ScreenshotCapture::capture(65);
-    if (shot.jpegData.empty()) {
+    if (!shot.hasImage()) {
+        // 记录具体失败阶段：哪个 malloc 失败 / capssc 返回码 / jpegSize
         static int s_capFails = 0;
         ++s_capFails;
+        diagLog("capture FAILED reason=%s rc=0x%08x size=%zu", shot.failReason ? shot.failReason : "unknown",
+                (unsigned)shot.failRc, shot.failSize);
         if (s_capFails <= 3 || s_capFails % 30 == 0) {
             stopQuiet(true, "capture FAILED (empty jpeg)");
         } else {
@@ -352,6 +372,17 @@ static void translateWorkerMain(void*) {
     if (g_config.displayRegion.enabled) {
         shot.maskNormalizedRect(g_config.displayRegion.x, g_config.displayRegion.y,
                                 g_config.displayRegion.w, g_config.displayRegion.h);
+    }
+    // 堆不够时 regionCrop/maskNormalizedRect 会跳过而不是崩溃：本轮直接放弃，避免上传空/半成品图
+    if (shot.oom || shot.jpegData.empty()) {
+        if (shot.oom) diagHeap("worker crop OOM");
+        std::lock_guard<std::mutex> lk(g_resultMutex);
+        g_errorText = L("Bellek yetersiz: ekran görüntüsü işlenemedi", "Out of memory: screenshot could not be processed", "内存不足：无法处理截图");
+        diagLog("worker crop OOM skip");
+        g_workerOutcome.store(2, std::memory_order_release);
+        g_translating = false;
+        g_workerBusy.store(false, std::memory_order_release);
+        return;
     }
 
     // 画面与上次上传的裁剪图完全一致 → 不再请求手机 OCR/翻译（静止对话时省掉无效请求）
@@ -396,7 +427,8 @@ static bool startTranslateWorker() {
         g_workerQuit.store(false, std::memory_order_release);
         g_workerEventCreated = true;
     }
-    static const size_t kStackSizes[] = {0x40000, 0x30000, 0x20000, 0x18000};
+    // 线程栈也从堆里出：256KB→128KB，给截屏/裁剪腾出一半余量（失败时再退到更小的栈）
+    static const size_t kStackSizes[] = {0x20000, 0x18000, 0x30000, 0x40000};
     Result rcCreate = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     Result rcStart  = rcCreate;
     size_t stackUsed = 0;
@@ -806,17 +838,115 @@ static void bindEditableTextItem(tsl::elm::ListItem* item, std::string* field, c
     });
 }
 
+// 退出自动翻译组合键：只允许常规按键（不含摇杆方向伪按键，避免误触）
+static constexpr u64 kExitComboMask =
+    HidNpadButton_A | HidNpadButton_B | HidNpadButton_X | HidNpadButton_Y |
+    HidNpadButton_StickL | HidNpadButton_StickR |
+    HidNpadButton_L | HidNpadButton_R | HidNpadButton_ZL | HidNpadButton_ZR |
+    HidNpadButton_Plus | HidNpadButton_Minus |
+    HidNpadButton_Up | HidNpadButton_Down | HidNpadButton_Left | HidNpadButton_Right;
+
+static std::string comboName(u64 mask) {
+    struct KeyName { u64 bit; const char* name; };
+    static const KeyName kKeys[] = {
+        {HidNpadButton_Minus, "-"}, {HidNpadButton_Plus, "+"},
+        {HidNpadButton_ZL, "ZL"}, {HidNpadButton_ZR, "ZR"},
+        {HidNpadButton_L, "L"}, {HidNpadButton_R, "R"},
+        {HidNpadButton_A, "A"}, {HidNpadButton_B, "B"},
+        {HidNpadButton_X, "X"}, {HidNpadButton_Y, "Y"},
+        {HidNpadButton_StickL, "L3"}, {HidNpadButton_StickR, "R3"},
+        {HidNpadButton_Up, "Up"}, {HidNpadButton_Down, "Down"},
+        {HidNpadButton_Left, "Left"}, {HidNpadButton_Right, "Right"},
+    };
+    std::string out;
+    for (const auto& k : kKeys) {
+        if (mask & k.bit) { if (!out.empty()) out += " + "; out += k.name; }
+    }
+    if (!out.empty()) return out;
+    char buf[24];
+    snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)mask);
+    return buf;
+}
+
+class SettingsGui;
+class ComboCaptureGui;
+static void openComboCaptureGui();
+
+// 组合键录制页：同时按住想要的按键，全部松开后保存；单按 B 取消
+class ComboCaptureGui : public tsl::Gui {
+    u64  m_acc = 0;
+    bool m_armed = false;
+    bool m_holding = false;
+    bool m_oldOverride = false;
+    tsl::elm::ListItem* m_item = nullptr;
+public:
+    ComboCaptureGui() {
+        m_oldOverride = tsl::overrideBackButton;
+        tsl::overrideBackButton = true; // B 也可能是组合键的一部分，先不让 libtesla 自动返回
+    }
+    ~ComboCaptureGui() { tsl::overrideBackButton = m_oldOverride; }
+
+    tsl::elm::Element* createUI() override {
+        auto* frame = new tsl::elm::OverlayFrame("TranslateNX", L("Çıkış Kombinasyonu", "Exit Combo", "退出组合键"));
+        auto* list = new tsl::elm::List();
+        m_item = new tsl::elm::ListItem(L("Yeni kombinasyon", "New combo", "按下想用的组合键"));
+        m_item->setValue(comboName(m_acc));
+        list->addItem(m_item);
+        list->addItem(new tsl::elm::ListItem(
+            L("2+ tuşa birlikte basın, bırakınca kaydedilir",
+              "Hold 2+ buttons together; saves on release",
+              "同时按住 2 个以上按键，全部松开后自动保存")));
+        list->addItem(new tsl::elm::ListItem(L("Tek başına B = iptal", "B alone = cancel", "单按 B 取消")));
+        frame->setContent(list);
+        return frame;
+    }
+
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        const u64 down = keysDown & kExitComboMask;
+        const u64 held = keysHeld & kExitComboMask;
+        if (!m_armed) {
+            // 等打开本页时按下的 A 先松开，避免把 A 录进组合键
+            if (held == 0 && down == 0) m_armed = true;
+            return true;
+        }
+        if (held != 0) {
+            m_holding = true;
+            if ((held & ~m_acc) != 0) {
+                m_acc |= held;
+                if (m_item) m_item->setValue(comboName(m_acc));
+            }
+            return true;
+        }
+        if (m_holding) {
+            m_holding = false;
+            if (m_acc == HidNpadButton_B) { tsl::goBack(); return true; }
+            if (m_acc != 0) {
+                g_config.hudExitCombo = m_acc;
+                ConfigManager::save(g_config);
+                diagLog("hud exit combo set=%s mask=0x%llx", comboName(m_acc).c_str(), (unsigned long long)m_acc);
+            }
+            // 必须 goBack（弹栈）而不是再 push 一个 SettingsGui：否则本页留在栈里，overrideBackButton
+            // 一直是 true，回到设置页后 B 键就彻底失灵了。
+            tsl::goBack();
+            return true;
+        }
+        return true;
+    }
+};
+
 class SettingsGui : public tsl::Gui {
     tsl::elm::ListItem* m_ocrApiItem = nullptr;
     tsl::elm::ListItem* m_transApiItem = nullptr;
     tsl::elm::ListItem* m_srcItem = nullptr;
     tsl::elm::ListItem* m_dstItem = nullptr;
     tsl::elm::ListItem* m_uiLangItem = nullptr;
+    tsl::elm::ListItem* m_exitComboItem = nullptr;
 
     void update() override {
         if (m_srcItem) m_srcItem->setValue(getLanguageName(g_config.srcLang));
         if (m_dstItem) m_dstItem->setValue(getLanguageName(g_config.dstLang));
         if (m_uiLangItem) m_uiLangItem->setValue(getLanguageName(g_config.uiLang));
+        if (m_exitComboItem) m_exitComboItem->setValue(comboName(g_config.hudExitCombo));
         
         if (m_ocrApiItem) {
             if (g_config.ocrApi == OcrApi::GoogleVision) m_ocrApiItem->setValue("Google Vision");
@@ -968,6 +1098,42 @@ public:
             return false;
         });
         list->addItem(shadowItem);
+
+        // 空译文保留时长：手机偶发返回空译文时，上一条译文在顶栏保留多久。
+        // ← 减 1 秒，→ 加 1 秒（0..60 秒）；0 = 永不自动清空，一直显示到新译文覆盖。
+        auto* graceItem = new tsl::elm::ListItem(
+            L("Boş Çeviri Bekleme Süresi", "Empty Translation Grace", "空译文保留时长"));
+        auto graceValue = [](int ms) -> std::string {
+            if (ms == 0) return L("Sürekli göster", "Never clear", "永不自动清空");
+            return std::to_string(ms / 1000) + L(" sn", " s", " 秒");
+        };
+        graceItem->setValue(graceValue(g_config.hudEmptyGraceMs));
+        graceItem->setClickListener([graceItem, graceValue](u64 keys) -> bool {
+            if (keys & HidNpadButton_Left) {
+                g_config.hudEmptyGraceMs = std::max(0, g_config.hudEmptyGraceMs - 1000);
+            } else if (keys & HidNpadButton_Right) {
+                g_config.hudEmptyGraceMs = std::min(60000, g_config.hudEmptyGraceMs + 1000);
+            } else {
+                return false;
+            }
+            ConfigManager::save(g_config);
+            graceItem->setValue(graceValue(g_config.hudEmptyGraceMs));
+            return true;
+        });
+        list->addItem(graceItem);
+
+        // 退出自动翻译组合键（避免与游戏常用 L/R 等按键冲突，可自行录制）
+        m_exitComboItem = new tsl::elm::ListItem(
+            L("Otomatik Çeviri Çıkış Tuşları", "Auto Translate Exit Combo", "退出自动翻译组合键"));
+        m_exitComboItem->setValue(comboName(g_config.hudExitCombo));
+        m_exitComboItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                openComboCaptureGui();
+                return true;
+            }
+            return false;
+        });
+        list->addItem(m_exitComboItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("OCR API ANAHTARLARI", "OCR API KEYS", "OCR API 密钥")));
 
@@ -1208,6 +1374,9 @@ public:
     void drawClickFlash(tsl::gfx::Renderer* renderer) override {}
     void drawClickAnimation(tsl::gfx::Renderer* renderer) override {}
 };
+
+// ComboCaptureGui 在上面已完整定义，SettingsGui 进来只需要这一个入口（返回用 goBack 弹栈）
+static void openComboCaptureGui() { tsl::changeTo<ComboCaptureGui>(); }
 
 class HelpGui : public tsl::Gui {
 public:
@@ -1596,6 +1765,19 @@ public:
             textX = padX;
             textY = padY;
         }
+        // 诊断：HUD 实际要绘制的行内容/位置变化时记一次（排查“收到译文但没显示”）
+        {
+            static std::string s_lastDrawn;
+            std::string cur;
+            for (const auto& l : lines) { cur += l; cur.push_back('\x1e'); }
+            cur += error ? "|E" : "|N";
+            if (cur != s_lastDrawn) {
+                s_lastDrawn = cur;
+                diagLog("hud draw lines=%zu error=%d x=%d y=%d w=%d h=%d text=%.120s",
+                        lines.size(), (int)error, (int)textX, (int)textY, custom ? (int)rw : 1280,
+                        custom ? (int)rh : (int)(lines.size() * lineH), lines.empty() ? "" : lines[0].c_str());
+            }
+        }
         for (const auto& line : lines) {
             // 文字阴影改为可选（hud_text_shadow，默认关）：关黑框时此前固定的 x+2/y+2 投影会显得文字有一层阴影
             if (!barBg && g_config.hudTextShadow) {
@@ -1717,12 +1899,12 @@ public:
         eventFire(&g_workerEvent);
     }
 
-    // 退出自动翻译：[ - ] + L + R 同时按（单按 - 在游戏里常被用到，会把 overlay 误关掉并触发 ovlloader 重载异常）。
-    // 游戏里的 B 键只吞掉，不能把浮层关掉。
+    // 退出自动翻译：同时按住用户设置的组合键（默认 [-] + L + R）。
+    // 组合键可在 设置 → 退出自动翻译组合键 里自行录制，避免和游戏按键冲突。
     bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
-        if ((keysDown & HidNpadButton_Minus) &&
-            ((keysHeld & (HidNpadButton_L | HidNpadButton_R)) == (HidNpadButton_L | HidNpadButton_R))) {
-            diagLog("HUD exit combo pressed");
+        const u64 exitCombo = g_config.hudExitCombo & kExitComboMask;
+        if (exitCombo != 0 && (keysHeld & exitCombo) == exitCombo && (keysDown & exitCombo) != 0) {
+            diagLog("HUD exit combo pressed combo=0x%llx (%s)", (unsigned long long)exitCombo, comboName(exitCombo).c_str());
             g_autoMode = false;
             g_translating = false;
             tsl::requestFrameSkip.store(false, std::memory_order_release);
@@ -1785,13 +1967,15 @@ public:
         if (m_frames == 40) {
             // Ekran tam temizken çekim yap
             auto shot = ScreenshotCapture::capture(65);
-            // 局部识别开启时，只裁剪指定区域再发给 OCR（提速 + 聚焦对话框）
+            // 局部识别开启时，只裁剪指定区域再发给 OCR（提速 + 聚焦对话框）；未开启时用整图
             if (g_config.ocrRegion.enabled) {
                 shot.regionCrop(g_config.ocrRegion.x, g_config.ocrRegion.y,
                                 g_config.ocrRegion.w, g_config.ocrRegion.h);
+            } else {
+                shot.materialize();
             }
-            g_lastShot = shot;
-            g_screenshotData = std::move(shot.jpegData);
+            g_lastShot = std::move(shot);
+            g_screenshotData = std::move(g_lastShot.jpegData);
 
             // Aynı frame içinde geri dönüp tekrar geçmek yerine tek hamlede ilerle.
             tsl::swapTo<LoadingGui>();
@@ -1811,6 +1995,7 @@ static void resetTranslationState() {
     g_errorText.clear();
     g_originalText.clear();
     g_lastAutoSourceText.clear();
+    g_lastNonEmptyTranslationTick = 0;
 }
 
 // 启动手动单次翻译，保留原有的截图后显示结果流程。
@@ -1834,7 +2019,7 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.5.2");
+            "by SertAy - 1.5.9");
 
         auto* list = new tsl::elm::List();
 
