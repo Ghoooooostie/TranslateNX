@@ -11,6 +11,7 @@
 #include "fullscreen.hpp"
 #include "webconfig.hpp"
 #include "pretranslate.hpp"
+#include "pretranslate_online.hpp"
 
 #include <string>
 #include <sstream>
@@ -24,6 +25,8 @@
 extern "C" void* sbrk(intptr_t increment);
 #include <cctype>
 #include <malloc.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <switch.h>
 
 // ─── Global durum ─────────────────────────────────────────────────────────
@@ -138,6 +141,7 @@ class FullscreenGui;
 
 void reloadOverlay();
 static void resetTranslationState();
+static std::vector<std::string> wrapToWidth(tsl::gfx::Renderer* renderer, const std::string& text, u32 fontSize, s32 maxWidth);
 
 // ─── Arka planda çeviri yap ────────────────────────────────────────────────
 static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = false) {
@@ -1069,6 +1073,261 @@ public:
     }
 };
 
+// ===== Pre-translate library switching + online download =====
+static void applyPretranslatePath(const std::string& path) {
+    g_config.pretranslatePath = path;
+    g_config.pretranslateEnabled = true;
+    ConfigManager::save(g_config);
+    PreTranslate::clearCache();
+    diagLog("pretranslate path set=%.100s", path.c_str());
+}
+
+static std::string fileSizeLabel(long long bytes) {
+    char buf[32];
+    if (bytes >= 1024LL * 1024LL) snprintf(buf, sizeof(buf), "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+    else if (bytes >= 1024) snprintf(buf, sizeof(buf), "%lld KB", (long long)(bytes / 1024));
+    else snprintf(buf, sizeof(buf), "%lld B", (long long)bytes);
+    return buf;
+}
+
+static bool suffixLibFile(const std::string& s) {
+    auto ends = [&](const char* suf) {
+        size_t n = strlen(suf);
+        if (s.size() < n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (tolower((unsigned char)s[s.size() - n + i]) != tolower((unsigned char)suf[i])) return false;
+        }
+        return true;
+    };
+    return ends(".json") || ends(".tsv") || ends(".txt");
+}
+
+class PreTranslateLibSelectGui : public tsl::Gui {
+public:
+    tsl::elm::Element* createUI() override {
+        const std::string libDir = "sdmc:/switch/TranslateNX/pretranslate";
+        auto* frame = new tsl::elm::OverlayFrame(L("Pre-translate Library", "Pre-translate Library", "预翻译库"), L("[B] Geri", "[B] Back", "[B] Back"));
+        auto* list = new tsl::elm::List();
+
+        auto* allItem = new tsl::elm::ListItem(L("All (folder)", "All (folder)", "目录内全部库"));
+        allItem->setValue(g_config.pretranslatePath == libDir ? "ACTIVE" : "");
+        allItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                applyPretranslatePath("sdmc:/switch/TranslateNX/pretranslate");
+                tsl::goBack();
+                return true;
+            }
+            return false;
+        });
+        list->addItem(allItem);
+
+        std::vector<std::pair<std::string, long long>> files;
+        if (DIR* d = opendir(libDir.c_str())) {
+            while (struct dirent* e = readdir(d)) {
+                std::string name = e->d_name;
+                if (name.empty() || name[0] == '.' || name[0] == '_') continue;
+                if (!suffixLibFile(name)) continue;
+                struct stat st{};
+                std::string full = libDir + "/" + name;
+                long long sz = (stat(full.c_str(), &st) == 0) ? (long long)st.st_size : 0;
+                files.emplace_back(name, sz);
+            }
+            closedir(d);
+        }
+        std::sort(files.begin(), files.end());
+        if (files.empty()) {
+            auto* empty = new tsl::elm::ListItem("---");
+            empty->setValue("---");
+            list->addItem(empty);
+        }
+        int idx = 0;
+        for (const auto& f : files) {
+            if (++idx > 30) break;
+            const std::string full = libDir + "/" + f.first;
+            auto* item = new tsl::elm::ListItem(f.first);
+            std::string val = fileSizeLabel(f.second);
+            if (g_config.pretranslatePath == full) val += " *";
+            item->setValue(val);
+            item->setClickListener([full](u64 keys) -> bool {
+                if (keys & HidNpadButton_A) {
+                    applyPretranslatePath(full);
+                    tsl::goBack();
+                    return true;
+                }
+                return false;
+            });
+            list->addItem(item);
+        }
+        frame->setContent(list);
+        return frame;
+    }
+};
+
+static std::vector<PreTranslateGameInfo> s_ptGames;
+static bool s_ptCatalogLoaded = false;
+static std::string s_ptQuery;
+static std::string s_ptDownloadName;
+static std::string s_ptDownloadUrl;
+static void ptSearchGame();
+
+class PreTranslateDownloadGui : public tsl::Gui {
+    std::string m_name;
+    std::string m_url;
+    int m_phase = 0;
+    bool m_ok = false;
+    std::string m_msg;
+
+    void draw(tsl::gfx::Renderer* r) {
+        r->clearScreen();
+        r->drawRect(0, 0, 1280, 720, tsl::Color(0, 0, 0, 14));
+        r->drawString("Online Pre-translate Download", false, 70, 70, 28, tsl::Color(15, 15, 15, 15));
+        auto lines = wrapToWidth(r, m_name, 22, 1120);
+        s32 y = 130;
+        for (size_t i = 0; i < lines.size() && i < 2; ++i) {
+            r->drawString(lines[i], false, 70, y, 22, tsl::Color(15, 15, 15, 15));
+            y += 30;
+        }
+        y += 20;
+        if (m_phase < 2) {
+            r->drawString("Downloading and converting... please wait", false, 70, y, 22, tsl::Color(15, 13, 3, 15));
+        } else {
+            r->drawString(m_ok ? "OK" : "FAILED", false, 70, y, 24,
+                          m_ok ? tsl::Color(3, 15, 5, 15) : tsl::Color(15, 5, 5, 15));
+            y += 40;
+            auto ml = wrapToWidth(r, m_msg, 20, 1120);
+            for (size_t i = 0; i < ml.size() && i < 6; ++i) {
+                r->drawString(ml[i], false, 70, y, 20, tsl::Color(15, 15, 15, 15));
+                y += 28;
+            }
+        }
+        r->drawString("[B] Back", false, 70, 690, 18, tsl::Color(11, 11, 11, 15));
+    }
+
+public:
+    PreTranslateDownloadGui() {
+        m_name = s_ptDownloadName;
+        m_url = s_ptDownloadUrl;
+    }
+    tsl::elm::Element* createUI() override {
+        auto* drawer = new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* r, s32, s32, s32, s32) { draw(r); });
+        drawer->setBoundaries(0, 0, 1280, 720);
+        tsl::requestFrameSkip.store(false, std::memory_order_release);
+        return drawer;
+    }
+    void update() override {
+        if (m_phase == 0) {
+            m_phase = 1;
+            tsl::requestFrameSkip.store(false, std::memory_order_release);
+            return;
+        }
+        if (m_phase == 1) {
+            PreTranslateGameInfo g;
+            g.name = m_name;
+            g.url = m_url;
+            std::string outPath, err;
+            bool ok = PreTranslateOnline::downloadAndInstall(g, "sdmc:/switch/TranslateNX/pretranslate", outPath, err);
+            m_ok = ok;
+            if (ok) {
+                m_msg = std::string("Library installed: ") + outPath;
+                applyPretranslatePath(outPath);
+            } else {
+                m_msg = err;
+                diagLog("pretranslate download FAILED %.100s", err.c_str());
+            }
+            m_phase = 2;
+            tsl::requestFrameSkip.store(false, std::memory_order_release);
+            return;
+        }
+        tsl::requestFrameSkip.store(true, std::memory_order_release);
+    }
+    bool handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        if (keysDown & HidNpadButton_B) {
+            if (m_phase >= 2) tsl::goBack();
+            return true;
+        }
+        return true;
+    }
+};
+
+class PreTranslateOnlineGui : public tsl::Gui {
+    std::string m_error;
+
+public:
+    tsl::elm::Element* createUI() override {
+        auto* frame = new tsl::elm::OverlayFrame(L("Online Pre-translate", "Online Pre-translate", "在线预翻译库"), L("[B] Geri", "[B] Back", "[B] 返回"));
+        auto* list = new tsl::elm::List();
+
+        if (!s_ptCatalogLoaded) {
+            std::string err;
+            bool ok = PreTranslateOnline::loadCatalog(s_ptGames, err, false);
+            s_ptCatalogLoaded = ok;
+            if (!ok) {
+                m_error = err;
+                diagLog("pretranslate catalog load FAILED %.100s", err.c_str());
+            } else {
+                diagLog("pretranslate catalog loaded games=%zu", s_ptGames.size());
+            }
+        }
+
+        auto* searchItem = new tsl::elm::ListItem(L("Search...", "Search...", "搜索游戏…"));
+        searchItem->setValue(s_ptQuery.empty() ? "ALL" : s_ptQuery);
+        searchItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) { ptSearchGame(); return true; }
+            return false;
+        });
+        list->addItem(searchItem);
+
+        if (!m_error.empty()) {
+            auto* ei = new tsl::elm::ListItem(L("Catalog failed", "Catalog failed", "目录加载失败"));
+            ei->setValue(m_error.substr(0, 60));
+            list->addItem(ei);
+            frame->setContent(list);
+            return frame;
+        }
+
+        std::string kw = s_ptQuery;
+        for (auto& c : kw) c = (char)tolower((unsigned char)c);
+        size_t shown = 0;
+        for (const auto& g : s_ptGames) {
+            if (!kw.empty()) {
+                std::string hay = g.name + " " + g.platform;
+                for (auto& c : hay) c = (char)tolower((unsigned char)c);
+                if (hay.find(kw) == std::string::npos) continue;
+            }
+            if (shown >= 80) break;
+            ++shown;
+            auto* item = new tsl::elm::ListItem(g.name);
+            item->setValue(g.platform + "  " + g.transDate);
+            std::string nm = g.name, url = g.url;
+            item->setClickListener([nm, url](u64 keys) -> bool {
+                if (keys & HidNpadButton_A) {
+                    s_ptDownloadName = nm;
+                    s_ptDownloadUrl = url;
+                    tsl::changeTo<PreTranslateDownloadGui>();
+                    return true;
+                }
+                return false;
+            });
+            list->addItem(item);
+        }
+        if (shown == 0) {
+            auto* ni = new tsl::elm::ListItem(L("No results", "No results", "没有匹配结果"));
+            ni->setValue("Search again");
+            list->addItem(ni);
+        }
+        frame->setContent(list);
+        return frame;
+    }
+};
+
+static void ptSearchGame() {
+    std::string q = s_ptQuery;
+    if (ConfigManager::promptKeyboard(L("Search game", "Search game", "搜索游戏").c_str(), q)) {
+        s_ptQuery = q;
+        tsl::changeTo<PreTranslateOnlineGui>();
+    }
+}
+
 class SettingsGui : public tsl::Gui {
     tsl::elm::ListItem* m_ocrApiItem = nullptr;
     tsl::elm::ListItem* m_transApiItem = nullptr;
@@ -1080,6 +1339,7 @@ class SettingsGui : public tsl::Gui {
     tsl::elm::ListItem* m_fullscreenModelItem = nullptr;
     tsl::elm::ListItem* m_ptEnabledItem = nullptr;
     tsl::elm::ListItem* m_ptOcrModeItem = nullptr;
+    tsl::elm::ListItem* m_ptLibItem = nullptr;
 
     void update() override {
         if (m_srcItem) m_srcItem->setValue(getLanguageName(g_config.srcLang));
@@ -1100,6 +1360,13 @@ class SettingsGui : public tsl::Gui {
                 m_fullscreenModelItem->setValue(L("OpenAI 视觉模型", "OpenAI Vision", "OpenAI 视觉模型"));
             else
                 m_fullscreenModelItem->setValue(L("其他接口（自定义）", "Other endpoint", "其他接口（自定义）"));
+        }
+        if (m_ptLibItem) {
+            std::string p = g_config.pretranslatePath;
+            size_t sl = p.find_last_of('/');
+            std::string nm = (sl == std::string::npos) ? p : p.substr(sl + 1);
+            if (nm.empty()) nm = "ALL";
+            m_ptLibItem->setValue(nm);
         }
         if (m_ptEnabledItem) {
             m_ptEnabledItem->setValue(g_config.pretranslateEnabled ? L("Açık", "On", "开") : L("Kapalı", "Off", "关"));
@@ -1178,6 +1445,26 @@ public:
         ptPathItem->setValue(g_config.pretranslatePath.empty() ? "-" : g_config.pretranslatePath);
         bindEditableTextItem(ptPathItem, &g_config.pretranslatePath, "Pre-translate path", false);
         list->addItem(ptPathItem);
+
+        m_ptLibItem = new tsl::elm::ListItem(L("Pre-translate Library", "Pre-translate Library", "预翻译库（切换）"));
+        m_ptLibItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                tsl::changeTo<PreTranslateLibSelectGui>();
+                return true;
+            }
+            return false;
+        });
+        list->addItem(m_ptLibItem);
+
+        auto* ptOnlineItem = new tsl::elm::ListItem(L("Online Pre-translate Download", "Online Pre-translate Download", "在线下载预翻译库"));
+        ptOnlineItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                tsl::changeTo<PreTranslateOnlineGui>();
+                return true;
+            }
+            return false;
+        });
+        list->addItem(ptOnlineItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("API AYARLARI", "API SETTINGS", "API 设置")));
 

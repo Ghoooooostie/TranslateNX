@@ -33,6 +33,13 @@ namespace HttpClient {
     HttpResponse get(const std::string& url,
                      const std::vector<std::string>& headers = {});
 
+    // Stream download to file (online pre-translation zip; not loaded into RAM)
+    bool downloadToFile(const std::string& url,
+                        const std::string& destPath,
+                        std::string& err,
+                        long timeoutSec = 300L,
+                        long long maxBytes = 150LL * 1024 * 1024);
+
     // Multipart form POST (OCR.space için)
     HttpResponse postMultipart(const std::string& url,
                                const std::vector<uint8_t>& fileData,

@@ -1,6 +1,7 @@
 #include "http_client.hpp"
 #include <curl/curl.h>
 #include <cstring>
+#include <cstdio>
 #include <switch.h>
 
 #include <cJSON.h>
@@ -10,6 +11,12 @@ static size_t writeCallback(char* ptr, size_t size, size_t nmemb, void* userdata
     auto* str = static_cast<std::string*>(userdata);
     str->append(ptr, size * nmemb);
     return size * nmemb;
+}
+
+static size_t fileWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    FILE* f = static_cast<FILE*>(userdata);
+    if (!f) return 0;
+    return fwrite(ptr, size, nmemb, f);
 }
 
 // ─── Ortak curl handle yapılandırması ─────────────────────────────────────
@@ -162,6 +169,47 @@ HttpResponse get(const std::string& url,
     if (headerList) curl_slist_free_all(headerList);
     curl_easy_cleanup(curl);
     return resp;
+}
+
+bool downloadToFile(const std::string& url,
+                    const std::string& destPath,
+                    std::string& err,
+                    long timeoutSec,
+                    long long maxBytes) {
+    err.clear();
+    FILE* f = fopen(destPath.c_str(), "wb");
+    if (!f) { err = "cannot open destination file"; return false; }
+    CURL* curl = curl_easy_init();
+    if (!curl) { fclose(f); err = "curl init failed"; return false; }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fileWriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, f);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)maxBytes);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "TranslateNX/1.6");
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    fclose(f);
+    if (res != CURLE_OK) {
+        err = curl_easy_strerror(res);
+        remove(destPath.c_str());
+        return false;
+    }
+    if (code < 200 || code >= 300) {
+        err = "HTTP " + std::to_string(code);
+        remove(destPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 HttpResponse postMultipart(const std::string& url,
