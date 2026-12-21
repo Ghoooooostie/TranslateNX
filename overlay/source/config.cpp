@@ -54,6 +54,10 @@ Config load() {
             fprintf(f, "moe_ocr_base_url=\n");
             fprintf(f, "deepl_api_key=\n");
             fprintf(f, "google_trans_api_key=\n");
+            fprintf(f, "fullscreen_api_key=\n");
+            fprintf(f, "fullscreen_base_url=\n");
+            fprintf(f, "fullscreen_model=\n");
+            fprintf(f, "fullscreen_dim=6\n");
             fclose(f);
         }
     } else {
@@ -91,6 +95,21 @@ Config load() {
     cfg.openaiTransBaseUrl  = iniGet(CONFIG_PATH, "openai_trans_base_url");
     cfg.openaiTransModel    = iniGet(CONFIG_PATH, "openai_trans_model");
 
+    // 全屏翻译（视觉模型）独立 API 字段先读原值，暂不回退
+    cfg.fullscreenApiKey    = iniGet(CONFIG_PATH, "fullscreen_api_key");
+    cfg.fullscreenBaseUrl   = iniGet(CONFIG_PATH, "fullscreen_base_url");
+    cfg.fullscreenModel     = iniGet(CONFIG_PATH, "fullscreen_model");
+    std::string fdim = iniGet(CONFIG_PATH, "fullscreen_dim");
+    if (!fdim.empty()) cfg.fullscreenDim = atoi(fdim.c_str());
+    if (cfg.fullscreenDim < 0) cfg.fullscreenDim = 0;
+    if (cfg.fullscreenDim > 12) cfg.fullscreenDim = 12;
+    std::string fthink = iniGet(CONFIG_PATH, "fullscreen_disable_thinking");
+    if (!fthink.empty()) cfg.fullscreenDisableThinking = (atoi(fthink.c_str()) != 0);
+    std::string fsrc = iniGet(CONFIG_PATH, "fullscreen_api_source");
+    cfg.fullscreenApiSource = (fsrc == "openai_vision") ? FullscreenApiSource::OpenAiVision : FullscreenApiSource::Custom;
+    std::string fautoref = iniGet(CONFIG_PATH, "fullscreen_auto_refresh");
+    if (!fautoref.empty()) cfg.fullscreenAutoRefresh = (atoi(fautoref.c_str()) != 0);
+
     // 兼容旧配置：旧的 openai_api_key / openai_base_url 作为视觉与翻译的共用 fallback
     std::string legacyKey = iniGet(CONFIG_PATH, "openai_api_key");
     std::string legacyUrl = iniGet(CONFIG_PATH, "openai_base_url");
@@ -98,6 +117,11 @@ Config load() {
     if (cfg.openaiVisionBaseUrl.empty()) cfg.openaiVisionBaseUrl = legacyUrl;
     if (cfg.openaiTransApiKey.empty())   cfg.openaiTransApiKey   = legacyKey;
     if (cfg.openaiTransBaseUrl.empty())  cfg.openaiTransBaseUrl  = legacyUrl;
+
+    // 全屏翻译未单独配置时，回退到视觉(OCR)模型的 key/base/model（旧 key 迁移之后再回退）
+    if (cfg.fullscreenApiKey.empty())  cfg.fullscreenApiKey  = cfg.openaiVisionApiKey;
+    if (cfg.fullscreenBaseUrl.empty()) cfg.fullscreenBaseUrl = cfg.openaiVisionBaseUrl;
+    if (cfg.fullscreenModel.empty())   cfg.fullscreenModel   = cfg.openaiModel;
     
     cfg.deeplApiKey      = iniGet(CONFIG_PATH, "deepl_api_key");
     cfg.googleTransApiKey = iniGet(CONFIG_PATH, "google_trans_api_key");
@@ -229,6 +253,10 @@ void save(const Config& cfg) {
                 if (lkey == "openai_trans_base_url") { lines.push_back("openai_trans_base_url=" + cfg.openaiTransBaseUrl + "\n"); foundOaiTransUrl = true; continue; }
                 if (lkey == "openai_model") { lines.push_back("openai_model=" + cfg.openaiModel + "\n"); foundOaiModel = true; continue; }
                 if (lkey == "openai_trans_model") { lines.push_back("openai_trans_model=" + cfg.openaiTransModel + "\n"); foundOaiTransModel = true; continue; }
+                if (lkey == "fullscreen_api_key" || lkey == "fullscreen_base_url" ||
+                    lkey == "fullscreen_model" || lkey == "fullscreen_dim" ||
+                    lkey == "fullscreen_disable_thinking" || lkey == "fullscreen_api_source" ||
+                    lkey == "fullscreen_auto_refresh") { continue; }
                 if (lkey == "deepl_api_key") { lines.push_back("deepl_api_key=" + cfg.deeplApiKey + "\n"); foundDeeplKey = true; continue; }
                 if (lkey == "google_trans_api_key") { lines.push_back("google_trans_api_key=" + cfg.googleTransApiKey + "\n"); foundGoogleTransKey = true; continue; }
                 if (lkey == "ocr_api_key") { lines.push_back("ocr_api_key=" + cfg.ocrApiKey + "\n"); foundOcrKey = true; continue; }
@@ -296,6 +324,15 @@ void save(const Config& cfg) {
         lines.push_back(std::string("hud_text_shadow=") + (cfg.hudTextShadow ? "1" : "0") + "\n");
         lines.push_back("hud_empty_grace_ms=" + std::to_string(cfg.hudEmptyGraceMs) + "\n");
         lines.push_back("hud_exit_combo=" + std::to_string((unsigned long long)cfg.hudExitCombo) + "\n");
+        // 全屏翻译 API：总是用当前内存值重写（允许设置页清空/修改后立即持久化）
+        lines.push_back("fullscreen_api_key=" + cfg.fullscreenApiKey + "\n");
+        lines.push_back("fullscreen_base_url=" + cfg.fullscreenBaseUrl + "\n");
+        lines.push_back("fullscreen_model=" + cfg.fullscreenModel + "\n");
+        lines.push_back("fullscreen_dim=" + std::to_string(cfg.fullscreenDim) + "\n");
+        lines.push_back(std::string("fullscreen_disable_thinking=") + (cfg.fullscreenDisableThinking ? "1" : "0") + "\n");
+        lines.push_back(std::string("fullscreen_api_source=") +
+                        (cfg.fullscreenApiSource == FullscreenApiSource::OpenAiVision ? "openai_vision" : "custom") + "\n");
+        lines.push_back(std::string("fullscreen_auto_refresh=") + (cfg.fullscreenAutoRefresh ? "1" : "0") + "\n");
     }
 
     f = fopen(CONFIG_PATH, "w");

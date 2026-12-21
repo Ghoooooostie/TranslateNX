@@ -82,5 +82,5 @@ namespace ScreenshotCapture {
     // Ekranın şu anki görüntüsünü JPEG olarak alır.
     // quality: 1-100 arası JPEG kalitesi (60-70 önerilen — RAM tasarrufu)
     // Dönüş: hasImage()==true → 成功；否则看 failReason / failRc / failSize
-    Screenshot capture(int quality = 65);
+    Screenshot capture(int quality = 65, bool displayLockHeld = false);
 }

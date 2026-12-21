@@ -17,6 +17,14 @@ enum class TranslateApi {
     OpenAiTranslate
 };
 
+// 全屏（全局）翻译使用的视觉模型来源：
+//   Custom       = 使用 fullscreen_* 这组独立的“其他接口 / 自定义 API”配置
+//   OpenAiVision = 使用 openai_vision_* / openai_model 这组 OpenAI 兼容视觉模型配置
+enum class FullscreenApiSource {
+    Custom,
+    OpenAiVision
+};
+
 // OCR 识别区域（归一化坐标 0..1，相对 1280x720 整图）
 // 默认识别最底部的对话框区域
 struct OcrRegion {
@@ -72,6 +80,15 @@ struct Config {
     std::string   openaiTransApiKey;        // 翻译模型 Bearer token (sk-...)
     std::string   openaiTransBaseUrl;       // 翻译模型基址, 如 https://api.openai.com/v1
     std::string   openaiTransModel;         // 翻译模型名, 如 gpt-4o-mini / 自建模型
+
+    // 全屏翻译（视觉模型：整图 → 译文+坐标）独立 API；留空时回退到上面的视觉(OCR)模型配置
+    std::string   fullscreenApiKey;         // 全屏翻译 Bearer token
+    std::string   fullscreenBaseUrl;        // 全屏翻译接口基址, 如 https://api.siliconflow.cn/v1
+    std::string   fullscreenModel;          // 视觉模型名, 如 Qwen/Qwen3-VL-32B-Instruct
+    int           fullscreenDim = 6;        // 全屏浅黑遮罩不透明度（RGBA4444 alpha 0..12，默认 6≈40%）
+    bool          fullscreenDisableThinking = true; // 关闭模型深度思考（WorkBuddy 本地网关支持，可显著提速）
+    bool          fullscreenAutoRefresh = true; // 全屏模式自动监测画面变化并重新翻译
+    FullscreenApiSource fullscreenApiSource = FullscreenApiSource::Custom; // 全局翻译选 OpenAI 视觉模型还是其他接口
     
     std::string   deeplApiKey;              // DeepL
     std::string   googleTransApiKey;        // Google Cloud Translate

@@ -56,7 +56,7 @@ struct CapsscGuard {
 };
 } // namespace
 
-Screenshot capture(int /*quality*/) {
+Screenshot capture(int /*quality*/, bool displayLockHeld) {
     Screenshot result;
 
     CapsscGuard capssc;
@@ -68,7 +68,10 @@ Screenshot capture(int /*quality*/) {
     }
 
     // 与主线程渲染互斥：拿同一把显示层锁，覆盖整个 capssc 调用。
-    tnsync::DisplayLock displayLock;
+    // 从 libtesla 主循环的 Gui::update() 里调用时，外层已经持有这把非递归 mutex，
+    // 再锁一次会死锁（表现为进全屏模式后卡住、一点反应都没有），此时传 displayLockHeld=true 跳过。
+    std::unique_lock<std::mutex> displayLock(tnsync::g_displayMutex, std::defer_lock);
+    if (!displayLockHeld) displayLock.lock();
 
     uint8_t* capBuf = allocPixels(kCaptureBufSize);
     if (!capBuf) {

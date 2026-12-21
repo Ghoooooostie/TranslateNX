@@ -17,9 +17,11 @@ namespace HttpClient {
 
     // Senkron POST — body: JSON string veya base64 vb.
     // headers: "Key: Value" formatında ek başlıklar
+    // timeoutSec: curl 超时（秒），默认 45；整屏视觉模型请求可传更大值
     HttpResponse post(const std::string& url,
                       const std::string& body,
-                      const std::vector<std::string>& headers = {});
+                      const std::vector<std::string>& headers = {},
+                      long timeoutSec = 45L);
 
     // 裸二进制 POST（手机 OCR API 使用）
     HttpResponse postBinary(const std::string& url,

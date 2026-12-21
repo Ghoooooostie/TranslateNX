@@ -16,11 +16,12 @@ static size_t writeCallback(char* ptr, size_t size, size_t nmemb, void* userdata
 static void configureCurl(CURL* curl, const std::string& url,
                            const std::vector<std::string>& headers,
                            std::string& responseBody,
-                           curl_slist*& headerList) {
+                           curl_slist*& headerList,
+                           long timeoutSec = 45L) {
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 45L);          // 45 sn timeout (OCR.space yoğunken sabırlı ol)
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);   // 默认 45 秒超时（OCR.space 等）
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 
     // SSL — Sertifika doğrulamasını kapatıyoruz
@@ -63,13 +64,14 @@ void cleanup() {
 
 HttpResponse post(const std::string& url,
                   const std::string& body,
-                  const std::vector<std::string>& headers) {
+                  const std::vector<std::string>& headers,
+                  long timeoutSec) {
     HttpResponse resp;
     CURL* curl = curl_easy_init();
     if (!curl) return resp;
 
     curl_slist* headerList = nullptr;
-    configureCurl(curl, url, headers, resp.body, headerList);
+    configureCurl(curl, url, headers, resp.body, headerList, timeoutSec);
 
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body.size());

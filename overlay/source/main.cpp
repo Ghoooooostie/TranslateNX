@@ -8,6 +8,7 @@
 #include "http_client.hpp"
 #include "ocr.hpp"
 #include "translate.hpp"
+#include "fullscreen.hpp"
 
 #include <string>
 #include <sstream>
@@ -131,8 +132,10 @@ class TranslateGui;
 class SettingsGui;
 class RegionEditorGui;
 class OnScreenOverlayGui;
+class FullscreenGui;
 
 void reloadOverlay();
+static void resetTranslationState();
 
 // ─── Arka planda çeviri yap ────────────────────────────────────────────────
 static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = false) {
@@ -560,6 +563,88 @@ public:
     }
 };
 
+// ─── 模型选择：局部翻译模型 ───────────────────────────────────────────────
+// 选择某个方案会实际改写下方 OCR API / 翻译 API；三个选项对应三套已配置的 API 通道。
+class LocalModelSelectGui : public tsl::Gui {
+public:
+    tsl::elm::Element* createUI() override {
+        auto* frame = new tsl::elm::OverlayFrame(
+            L("Yerel Çeviri Modeli", "Local Translation Model", "局部翻译模型"),
+            L("[B] Geri", "[B] Back", "[B] 返回"));
+        auto* list = new tsl::elm::List();
+
+        struct Opt { int id; std::string label; };
+        std::vector<Opt> opts = {
+            {0, L("MoeTranslate Telefon (OCR+Çeviri)", "MoeTranslate Phone (OCR+Translate)", "MoeTranslate 手机（OCR+翻译）")},
+            {1, L("OpenAI Görme + Çeviri Modeli", "OpenAI Vision + Translate Model", "OpenAI 视觉模型 + 翻译模型")},
+            {2, L("Diğer OCR / Çeviri API'leri", "Other OCR / Translate APIs", "其他 OCR / 翻译 API（下方单独选）")},
+        };
+
+        for (const auto& o : opts) {
+            auto* item = new tsl::elm::ListItem(o.label);
+            item->setClickListener([o](u64 keys) -> bool {
+                if (!(keys & HidNpadButton_A)) return false;
+                if (o.id == 0) {
+                    g_config.ocrApi = OcrApi::MoeTranslate;
+                } else if (o.id == 1) {
+                    g_config.ocrApi = OcrApi::OpenAiVision;
+                    g_config.translateApi = TranslateApi::OpenAiTranslate;
+                } else {
+                    if (g_config.ocrApi == OcrApi::MoeTranslate || g_config.ocrApi == OcrApi::OpenAiVision)
+                        g_config.ocrApi = OcrApi::OcrSpace;
+                    if (g_config.translateApi == TranslateApi::OpenAiTranslate)
+                        g_config.translateApi = TranslateApi::MyMemory;
+                }
+                ConfigManager::save(g_config);
+                tsl::goBack();
+                return true;
+            });
+            list->addItem(item);
+        }
+
+        frame->setContent(list);
+        return frame;
+    }
+};
+
+// ─── 模型选择：全局（全屏）翻译模型 ────────────────────────────────────────
+class FullscreenModelSelectGui : public tsl::Gui {
+public:
+    tsl::elm::Element* createUI() override {
+        auto* frame = new tsl::elm::OverlayFrame(
+            L("Tam Ekran Çeviri Modeli", "Fullscreen Translation Model", "全局翻译模型（全屏）"),
+            L("[B] Geri", "[B] Back", "[B] 返回"));
+        auto* list = new tsl::elm::List();
+
+        struct Opt { FullscreenApiSource src; std::string label; };
+        std::vector<Opt> opts = {
+            {FullscreenApiSource::OpenAiVision, L("OpenAI görme modeli (Görme API ayarları)", "OpenAI Vision model (uses Vision API settings)", "OpenAI 视觉模型（用视觉模型 API 配置）")},
+            {FullscreenApiSource::Custom, L("Diğer arayüz (Tam ekran API ayarları)", "Other endpoint (uses Fullscreen API settings)", "其他接口（用全屏翻译 API 配置）")},
+        };
+
+        for (const auto& o : opts) {
+            auto* item = new tsl::elm::ListItem(o.label);
+            if (g_config.fullscreenApiSource == o.src) {
+                item->setValue(L("Seçili", "Active", "当前"));
+                item->setValueColor(tsl::Color(0, 15, 0, 15));
+            }
+            item->setClickListener([o](u64 keys) -> bool {
+                if (!(keys & HidNpadButton_A)) return false;
+                if (g_config.fullscreenApiSource != o.src) {
+                    g_config.fullscreenApiSource = o.src;
+                    ConfigManager::save(g_config);
+                }
+                tsl::goBack();
+                return true;
+            });
+            list->addItem(item);
+        }
+
+        frame->setContent(list);
+        return frame;
+    }
+};
+
 class UiLanguageSelectGui : public tsl::Gui {
 public:
     tsl::elm::Element* createUI() override {
@@ -941,12 +1026,29 @@ class SettingsGui : public tsl::Gui {
     tsl::elm::ListItem* m_dstItem = nullptr;
     tsl::elm::ListItem* m_uiLangItem = nullptr;
     tsl::elm::ListItem* m_exitComboItem = nullptr;
+    tsl::elm::ListItem* m_localModelItem = nullptr;
+    tsl::elm::ListItem* m_fullscreenModelItem = nullptr;
 
     void update() override {
         if (m_srcItem) m_srcItem->setValue(getLanguageName(g_config.srcLang));
         if (m_dstItem) m_dstItem->setValue(getLanguageName(g_config.dstLang));
         if (m_uiLangItem) m_uiLangItem->setValue(getLanguageName(g_config.uiLang));
         if (m_exitComboItem) m_exitComboItem->setValue(comboName(g_config.hudExitCombo));
+        if (m_localModelItem) {
+            if (g_config.ocrApi == OcrApi::MoeTranslate) {
+                m_localModelItem->setValue(L("MoeTranslate 手机", "MoeTranslate Phone", "MoeTranslate 手机"));
+            } else if (g_config.ocrApi == OcrApi::OpenAiVision && g_config.translateApi == TranslateApi::OpenAiTranslate) {
+                m_localModelItem->setValue(L("OpenAI 视觉+翻译", "OpenAI Vision+Translate", "OpenAI 视觉+翻译"));
+            } else {
+                m_localModelItem->setValue(L("其他 OCR/翻译 API", "Other OCR/Trans APIs", "其他 OCR/翻译 API"));
+            }
+        }
+        if (m_fullscreenModelItem) {
+            if (g_config.fullscreenApiSource == FullscreenApiSource::OpenAiVision)
+                m_fullscreenModelItem->setValue(L("OpenAI 视觉模型", "OpenAI Vision", "OpenAI 视觉模型"));
+            else
+                m_fullscreenModelItem->setValue(L("其他接口（自定义）", "Other endpoint", "其他接口（自定义）"));
+        }
         
         if (m_ocrApiItem) {
             if (g_config.ocrApi == OcrApi::GoogleVision) m_ocrApiItem->setValue("Google Vision");
@@ -966,6 +1068,29 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(L("Ayarlar", "Settings", "设置"), L("[B] Geri", "[B] Back", "[B] 返回"));
         auto* list  = new tsl::elm::List();
+
+        // ── 模型选择：局部翻译模型 / 全局翻译模型（先配置下方 API，再在这里切换）──
+        list->addItem(new tsl::elm::CategoryHeader(L("MODEL SEÇİMİ", "MODEL SELECTION", "模型选择")));
+
+        m_localModelItem = new tsl::elm::ListItem(L("Yerel Çeviri Modeli", "Local Translation Model", "局部翻译模型"));
+        m_localModelItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                tsl::changeTo<LocalModelSelectGui>();
+                return true;
+            }
+            return false;
+        });
+        list->addItem(m_localModelItem);
+
+        m_fullscreenModelItem = new tsl::elm::ListItem(L("Tam Ekran Çeviri Modeli", "Fullscreen Translation Model", "全局翻译模型（全屏）"));
+        m_fullscreenModelItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                tsl::changeTo<FullscreenModelSelectGui>();
+                return true;
+            }
+            return false;
+        });
+        list->addItem(m_fullscreenModelItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("API AYARLARI", "API SETTINGS", "API 设置")));
 
@@ -1170,7 +1295,7 @@ public:
 
         list->addItem(new tsl::elm::CategoryHeader(L("OPENAI (ÖZEL MODEL)", "OPENAI (CUSTOM MODEL)", "OPENAI（自定义模型）")));
 
-        list->addItem(new tsl::elm::CategoryHeader(L("GÖRME (OCR)", "VISION (OCR)", "视觉模型（OCR）")));
+        list->addItem(new tsl::elm::CategoryHeader(L("GÖRME (OCR / OPENAI GÖRME)", "VISION (OCR / OPENAI VISION)", "视觉模型（OCR / OpenAI 视觉）")));
 
         auto* oaiVisKey = new tsl::elm::ListItem(L("Vision API Key", "Vision API Key", "视觉 API Key"));
         bool visOk = !g_config.openaiVisionApiKey.empty() && !g_config.openaiVisionBaseUrl.empty();
@@ -1207,6 +1332,62 @@ public:
         oaiTrans->setValue(g_config.openaiTransModel.empty() ? L("Boş", "Empty", "空") : g_config.openaiTransModel);
         bindEditableTextItem(oaiTrans, &g_config.openaiTransModel, "Translate Model", false);
         list->addItem(oaiTrans);
+
+        // ── 全屏翻译“其他接口”独立 API（全局模型选择“其他接口”时使用）──
+        list->addItem(new tsl::elm::CategoryHeader(
+            L("TAM EKRAN ÇEVİRİ (DİĞER ARAYÜZ)", "FULLSCREEN TRANSLATE (OTHER ENDPOINT)", "全屏翻译（其他接口 / 自定义 API）")));
+
+        auto* fsKey = new tsl::elm::ListItem(L("Fullscreen API Key", "Fullscreen API Key", "全屏翻译 API Key"));
+        bool fsOk = !g_config.fullscreenApiKey.empty() && !g_config.fullscreenBaseUrl.empty();
+        fsKey->setValue(fsOk ? L("Aktif", "Set", "已设置") : L("Pasif", "None", "未设置"));
+        fsKey->setValueColor(fsOk ? tsl::Color(0, 15, 0, 15) : tsl::Color(15, 0, 0, 15));
+        bindEditableTextItem(fsKey, &g_config.fullscreenApiKey, "Fullscreen API Key", true);
+        list->addItem(fsKey);
+
+        auto* fsUrl = new tsl::elm::ListItem(L("Fullscreen Base URL", "Fullscreen Base URL", "全屏翻译接口地址"));
+        fsUrl->setValue(g_config.fullscreenBaseUrl.empty() ? L("Boş", "Empty", "空") : g_config.fullscreenBaseUrl);
+        bindEditableTextItem(fsUrl, &g_config.fullscreenBaseUrl, "Fullscreen Base URL", false);
+        list->addItem(fsUrl);
+
+        auto* fsModel = new tsl::elm::ListItem(L("Fullscreen Model", "Fullscreen Model", "全屏翻译模型名"));
+        fsModel->setValue(g_config.fullscreenModel.empty() ? L("Boş", "Empty", "空") : g_config.fullscreenModel);
+        bindEditableTextItem(fsModel, &g_config.fullscreenModel, "Fullscreen Model", false);
+        list->addItem(fsModel);
+
+        // 全屏浅黑遮罩浓度：0..12（RGBA4444 alpha），← 变浅，→ 变深
+        auto* fsDim = new tsl::elm::ListItem(L("Tam Ekran Karartma", "Fullscreen Dim", "全屏遮罩深浅"));
+        auto dimValue = [](int v) -> std::string {
+            if (v <= 0) return L("Kapalı", "OFF", "关闭");
+            return std::to_string(v) + "/12";
+        };
+        fsDim->setValue(dimValue(g_config.fullscreenDim));
+        fsDim->setClickListener([fsDim, dimValue](u64 keys) -> bool {
+            if (keys & HidNpadButton_Left) {
+                g_config.fullscreenDim = std::max(0, g_config.fullscreenDim - 1);
+            } else if (keys & HidNpadButton_Right) {
+                g_config.fullscreenDim = std::min(12, g_config.fullscreenDim + 1);
+            } else {
+                return false;
+            }
+            ConfigManager::save(g_config);
+            fsDim->setValue(dimValue(g_config.fullscreenDim));
+            return true;
+        });
+        list->addItem(fsDim);
+
+        auto* fsAuto = new tsl::elm::ListItem(
+            L("Tam Ekran Otomatik Yenile", "Fullscreen Auto Refresh", "全屏自动刷新"));
+        fsAuto->setValue(g_config.fullscreenAutoRefresh ? L("Açık", "ON", "开") : L("Kapalı", "OFF", "关"));
+        fsAuto->setClickListener([fsAuto](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                g_config.fullscreenAutoRefresh = !g_config.fullscreenAutoRefresh;
+                ConfigManager::save(g_config);
+                fsAuto->setValue(g_config.fullscreenAutoRefresh ? L("Açık", "ON", "开") : L("Kapalı", "OFF", "关"));
+                return true;
+            }
+            return false;
+        });
+        list->addItem(fsAuto);
 
         frame->setContent(list);
         return frame;
@@ -1416,7 +1597,8 @@ public:
             "Oyundayken UltraHand arayüzünü açın. (Ekranın sol kenarından sağa kaydırın veya L + R + Aşağı Yön + Sağ Analoğa basın.)",
             "Menüden TranslateNX'i başlatın (Y tuşu ile kısayol atayabilirsiniz).",
             "Ayarlar'dan kullanacağınız API'leri, Oyun Dilini (Kaynak) ve Kendi Dilinizi (Hedef) seçin.",
-            "Ekranda yazı varken \"Çeviriye Başla\"ya basın. Taranan cümleler listelenecektir; detaylı çeviri için üzerine tıklamanız yeterlidir.",
+            "\"Tam Ekran Çeviri\" ekranın tamamını görme modeliyle çevirir ve çevirileri orijinal metinlerin konumuna yerleştirir ([A] yeniden çevir, [B] çık).",
+            "\"Otomatik Çeviri\" oynarken ekranı sürekli tarar ve çeviriyi üst şeritte/özel alanda gösterir.",
         };
 
         std::vector<std::string> linesEN = {
@@ -1450,7 +1632,8 @@ public:
             "Open the UltraHand interface while in-game. (Swipe right from the left edge of the screen or press L + R + D-Pad Down + Right Stick.)",
             "Start TranslateNX from the menu (You can assign a shortcut using the Y button).",
             "Select the APIs, Game Language (Source) and Your Language (Target) from the Settings.",
-            "When there is text on the screen, press \"Start Translation\". The scanned sentences will be listed; simply click on them for detailed translation.",
+            "\"Full-screen Translation\" translates the whole screen with a vision model and places each translation at the original text position ([A] retranslate, [B] exit).",
+            "\"Auto Translation\" keeps scanning while you play and shows translations in the top bar / custom display region.",
         };
 
         const auto& lines = (g_config.uiLang == "TR") ? linesTR : linesEN;
@@ -1660,6 +1843,344 @@ static int hudMaxBarHeightPx() {
     const int fs = std::max(14, std::min(44, g_config.hudFontSize));
     return 10 * 2 + 4 * (fs + 6) - 6 + 8;
 }
+
+// 全屏翻译 GUI（--fullscreen 模式）：整屏截图 → 视觉模型返回「译文 + 原文框坐标」→
+// 只在每块原文所在位置铺浅黑底并绘制译文，不整屏压黑、不重复弹“请稍候”。
+class FullscreenGui : public tsl::Gui {
+public:
+    enum class Phase { HideWait, SendPending, Show };
+
+private:
+    size_t m_oldBgAlpha = 0;
+    Phase  m_phase = Phase::HideWait;
+    int    m_waitFrames = 0;
+    int    m_retry = 0;       // 模型偶发返回 {"items":[]} 时的自动重试次数（最多 2 次）
+    int    m_hideFrames = 30; // 截图前保持全透明的帧数（首次/A 重译为 30；自动刷新只需几帧）
+    bool   m_skipSameHash = false; // 自动刷新时：画面与上次相同则不请求模型
+    u64    m_lastShotHash = 0;
+    u64    m_lastResultTick = 0;   // 上一次结果/错误出现的时刻（用于计算自动刷新间隔）
+    std::vector<FullscreenItem> m_items;
+    std::string m_error;
+    std::vector<uint8_t> m_pendingJpeg;
+
+    void requestRedraw() {
+        tsl::clearGlyphCacheNow.store(true, std::memory_order_release);
+        tsl::requestFrameSkip.store(false, std::memory_order_release);
+    }
+
+    void startRetranslate(const char* why) {
+        m_phase = Phase::HideWait;
+        m_waitFrames = 0;
+        m_hideFrames = 30;
+        m_skipSameHash = false;
+        m_retry = 0;
+        // 保留旧的 m_items：重新翻译期间先继续显示旧译文，新结果回来再整体替换，不闪“请稍候”
+        m_error.clear();
+        m_pendingJpeg.clear();
+        diagLog("fullscreen start (%s)", why);
+        requestRedraw();
+    }
+
+    // 按原文框大小给译文选字号（只取 4 档固定字号，避免字形缓存按大量字号膨胀）
+    static int pickFontSize(int bh) {
+        if (bh >= 130) return 34;
+        if (bh >= 70)  return 28;
+        if (bh >= 36)  return 22;
+        return 16;
+    }
+
+    // 在原文框内绘制一块译文：按框宽换行，超出行数则截断加省略号，框内垂直居中
+    void drawItem(tsl::gfx::Renderer* r, const FullscreenItem& it) {
+        if (it.text.empty()) return;
+        s32 bx = (s32)(it.x * 1280.0f);
+        s32 by = (s32)(it.y * 720.0f);
+        s32 bw = (s32)(it.w * 1280.0f);
+        s32 bh = (s32)(it.h * 720.0f);
+        if (bx < 0) bx = 0;
+        if (by < 0) by = 0;
+        if (bx > 1279) bx = 1279;
+        if (by > 719) by = 719;
+        if (bx + bw > 1280) bw = 1280 - bx;
+        if (by + bh > 720) bh = 720 - by;
+        if (bw < 16 || bh < 10) return;
+
+        // 只在有文字的位置铺浅黑底（原文框 + 6px 边距），不再整屏压黑，画面其余部分保持原样
+        const int dim = std::max(0, std::min(12, g_config.fullscreenDim));
+        if (dim > 0) {
+            const s32 pad = 6;
+            s32 x0 = bx - pad; if (x0 < 0) x0 = 0;
+            s32 y0 = by - pad; if (y0 < 0) y0 = 0;
+            s32 x1 = bx + bw + pad; if (x1 > 1280) x1 = 1280;
+            s32 y1 = by + bh + pad; if (y1 > 720) y1 = 720;
+            if (x1 > x0 && y1 > y0) r->drawRect(x0, y0, x1 - x0, y1 - y0, tsl::Color(0, 0, 0, (u8)dim));
+        }
+
+        const int fs = pickFontSize(bh);
+        const int lineH = fs + 2;
+        int maxLines = bh / lineH;
+        if (maxLines < 1) maxLines = 1;
+        if (maxLines > 8) maxLines = 8;
+
+        auto lines = wrapToWidth(r, it.text, (u32)fs, bw);
+        bool truncated = false;
+        if ((int)lines.size() > maxLines) {
+            lines.resize((size_t)maxLines);
+            truncated = true;
+        }
+        if (truncated && !lines.empty()) {
+            // 去掉末尾若干字符后加省略号（按 UTF-8 码点回退）
+            std::string& last = lines.back();
+            while (!last.empty()) {
+                unsigned char c = (unsigned char)last.back();
+                last.pop_back();
+                if ((c & 0xC0) != 0x80) break; // 删完整一个 UTF-8 字符
+                while (!last.empty() && ((unsigned char)last.back() & 0xC0) == 0x80) last.pop_back();
+                break;
+            }
+            last += "…";
+        }
+
+        int totalH = (int)lines.size() * lineH - 2;
+        int ty = by;
+        if (totalH < bh) ty = by + (bh - totalH) / 2;
+
+        for (const auto& line : lines) {
+            if (!line.empty()) {
+                const s32 baseline = ty + fs;
+                if (baseline > by + bh + 2 || baseline > 720) break;
+                // 与 HUD 的 hud_text_shadow 一致：右下 2px 纯黑投影，再画白字。
+                // 之前这里是 1px、alpha=12/15 的淡阴影，在浅黑遮罩上几乎看不出来，等于没加。
+                r->drawString(line, false, bx + 2, baseline + 2, (u32)fs, tsl::Color(0, 0, 0, 15));
+                r->drawString(line, false, bx, baseline, (u32)fs, tsl::Color(15, 15, 15, 15));
+            }
+            ty += lineH;
+        }
+    }
+
+    void drawBottomBar(tsl::gfx::Renderer* r, const std::string& text) {
+        auto hd = r->getTextDimensions(text, false, 16);
+        const s32 hw = (s32)hd.first + 28;
+        const s32 hx = (1280 - hw) / 2;
+        r->drawRect(hx, 720 - 30, hw, 26, tsl::Color(0, 0, 0, 10));
+        r->drawString(text, false, hx + 14, 720 - 12, 16, tsl::Color(13, 13, 13, 15));
+    }
+
+    void drawFullscreen(tsl::gfx::Renderer* r) {
+        r->clearScreen();
+        if (m_phase == Phase::HideWait) return; // 全透明，等待截图
+
+        if (m_phase == Phase::SendPending) {
+            // 重新翻译时旧译文继续显示，只在底部给小号“翻译中…”提示，不再全屏铺黑+盖住画面
+            for (const auto& it : m_items) drawItem(r, it);
+            drawBottomBar(r, L("Çevriliyor…    [B] Çık", "Translating…    [B] Exit", "翻译中…    [B] 退出"));
+            return;
+        }
+
+        if (!m_error.empty()) {
+            const std::string full = L("HATA: ", "ERROR: ", "错误：") + m_error;
+            auto lines = wrapToWidth(r, full, 22, 1160);
+            const size_t n = std::min<size_t>(lines.size(), 6);
+            s32 maxW = 0;
+            for (size_t i = 0; i < n; ++i) {
+                auto d = r->getTextDimensions(lines[i], false, 22);
+                if ((s32)d.first > maxW) maxW = (s32)d.first;
+            }
+            const s32 panelW = maxW + 48;
+            const s32 panelH = (s32)n * 30 + 20;
+            r->drawRect((1280 - panelW) / 2, 26, panelW, panelH, tsl::Color(0, 0, 0, 11));
+            s32 y = 48;
+            for (size_t i = 0; i < n; ++i) {
+                auto d = r->getTextDimensions(lines[i], false, 22);
+                r->drawString(lines[i], false, (1280 - (s32)d.first) / 2, y, 22, tsl::Color(15, 6, 6, 15));
+                y += 30;
+            }
+        } else if (m_items.empty()) {
+            const std::string msg = L("Çevrilecek metin bulunamadı · [A] Tekrar çevir  [B] Çık", "No text found · [A] Retranslate  [B] Exit", "未找到可翻译的文字 · [A] 重新翻译  [B] 退出");
+            auto d = r->getTextDimensions(msg, false, 24);
+            const s32 mw = (s32)d.first;
+            r->drawRect((1280 - mw) / 2 - 18, 344, mw + 36, 46, tsl::Color(0, 0, 0, 11));
+            r->drawString(msg, false, (1280 - mw) / 2, 376, 24, tsl::Color(15, 15, 15, 15));
+        } else {
+            for (const auto& it : m_items) drawItem(r, it);
+        }
+
+        // 底部操作提示条
+        drawBottomBar(r, L("[A] Tekrar çevir    [B] Tam ekrandan çık    [-] Otomatik çeviri", "[A] Retranslate    [B] Exit full-screen    [-] Auto (region) translation", "[A] 重新翻译    [B] 退出全屏翻译    [-] 切到局部翻译"));
+    }
+
+public:
+    FullscreenGui() {
+        m_oldBgAlpha = tsl::defaultBackgroundAlpha;
+        tsl::defaultBackgroundAlpha = 0;
+        tsl::requestFrameSkip.store(false, std::memory_order_release);
+    }
+    ~FullscreenGui() {
+        tsl::defaultBackgroundAlpha = m_oldBgAlpha;
+        tsl::requestFrameSkip.store(false, std::memory_order_release);
+    }
+
+    tsl::elm::Element* createUI() override {
+        tsl::hlp::requestForeground(false);
+        diagHeap("fullscreen createUI");
+        auto* drawer = new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* r, s32, s32, s32, s32) {
+            this->drawFullscreen(r);
+        });
+        drawer->setBoundaries(0, 0, 1280, 720);
+        return drawer;
+    }
+
+    void update() override {
+        // 与 HUD 相同：libtesla 显示 overlay 时会抢走焦点，发现被抢回就立即还给游戏，
+        // 否则游戏画面会被挂起/遮挡，截不到游戏也看不到下面的画面。
+        if (ult::currentForeground.load(std::memory_order_acquire)) {
+            ult::currentForeground.store(false, std::memory_order_release);
+            tsl::hlp::requestForeground(false);
+        }
+        if (m_phase == Phase::HideWait) {
+            // 先画若干帧全透明画面，让上一帧的遮罩/译文从合成层退掉，capssc 才截到纯游戏画面
+            if (m_waitFrames == 0) diagLog("fullscreen update first frame fg=%d", (int)ult::currentForeground.load(std::memory_order_acquire));
+            if (++m_waitFrames < m_hideFrames) return;
+            // 主循环此刻已持有显示层锁（tnsync::DisplayLock），这里必须跳过 capture 内部的重复加锁
+            auto shot = ScreenshotCapture::capture(70, true);
+            diagLog("fullscreen capture returned hasImage=%d reason=%s rc=0x%08x size=%zu",
+                    (int)shot.hasImage(), shot.failReason ? shot.failReason : "-",
+                    (unsigned)shot.failRc, shot.failSize);
+            if (!shot.hasImage()) {
+                diagLog("fullscreen capture FAILED reason=%s rc=0x%08x size=%zu",
+                        shot.failReason ? shot.failReason : "unknown", (unsigned)shot.failRc, shot.failSize);
+                m_error = L("无法截取屏幕", "Screenshot could not be captured", "无法截取屏幕");
+                m_phase = Phase::Show;
+                m_lastResultTick = svcGetSystemTick();
+                tsl::requestFrameSkip.store(true, std::memory_order_release);
+                return;
+            }
+            shot.materialize();
+            if (shot.oom || shot.jpegData.empty()) {
+                diagHeap("fullscreen materialize OOM");
+                m_error = L("内存不足：无法处理截图", "Out of memory: screenshot could not be processed", "内存不足：无法处理截图");
+                m_phase = Phase::Show;
+                m_lastResultTick = svcGetSystemTick();
+                tsl::requestFrameSkip.store(true, std::memory_order_release);
+                return;
+            }
+            // 自动刷新：画面 JPEG 与上次发给模型的完全一致时不重复请求，直接恢复旧译文显示
+            const u64 shotHash = fnv1a64(shot.jpegData);
+            if (m_skipSameHash) {
+                m_skipSameHash = false;
+                if (shotHash == m_lastShotHash) {
+                    diagLog("fullscreen auto refresh: frame unchanged");
+                    m_phase = Phase::Show;
+                    m_lastResultTick = svcGetSystemTick();
+                    requestRedraw();
+                    return;
+                }
+            }
+            m_lastShotHash = shotHash;
+            m_pendingJpeg = std::move(shot.jpegData);
+            diagLog("fullscreen captured bytes=%zu", m_pendingJpeg.size());
+            m_phase = Phase::SendPending;
+            // 先让主循环画出“翻译中…”这一帧，再在下一帧发请求（HTTP 阻塞数秒）
+            tsl::requestFrameSkip.store(false, std::memory_order_release);
+            return;
+        }
+
+        if (m_phase == Phase::SendPending) {
+            // 全局翻译模型选择：OpenAI 视觉模型（openai_vision_*）或“其他接口”（fullscreen_*）
+            const bool useOpenAiVision = (g_config.fullscreenApiSource == FullscreenApiSource::OpenAiVision);
+            const std::string apiKey  = useOpenAiVision ? g_config.openaiVisionApiKey  : g_config.fullscreenApiKey;
+            const std::string baseUrl = useOpenAiVision ? g_config.openaiVisionBaseUrl : g_config.fullscreenBaseUrl;
+            const std::string model   = useOpenAiVision ? g_config.openaiModel         : g_config.fullscreenModel;
+            // OpenAI 视觉模型配置可能对接官方/第三方严格接口，不带 WorkBuddy 专用的 thinking 字段；
+            // 只有“其他接口”走 fullscreen_disable_thinking 开关。
+            const bool disableThinking = useOpenAiVision ? false : g_config.fullscreenDisableThinking;
+            diagLog("fullscreen request source=%s model=%s base=%.80s thinking_off=%d",
+                    useOpenAiVision ? "openai_vision" : "custom", model.c_str(), baseUrl.c_str(), (int)disableThinking);
+            auto res = Fullscreen::runOpenAiVisionTranslate(std::move(m_pendingJpeg),
+                                                            apiKey,
+                                                            baseUrl,
+                                                            model,
+                                                            g_config.srcLang,
+                                                            g_config.dstLang,
+                                                            disableThinking);
+            m_pendingJpeg.clear();
+            const size_t got = res.items.size();
+            diagLog("fullscreen result ok=%d items=%zu err=%.100s",
+                    (int)res.success, got, res.errorMsg.c_str());
+            if (!res.rawReply.empty()) diagLog("fullscreen raw=%.240s", res.rawReply.c_str());
+            // 模型偶发误判“画面无文字”返回 {"items":[]}（实机日志出现过一次，按 A 重试就有结果）。
+            // 自动重新截屏重试，最多 2 次，避免直接把“未找到可翻译的文字”甩给用户。
+            if (res.success && got == 0 && m_retry < 2) {
+                ++m_retry;
+                diagLog("fullscreen empty result, auto retry %d", m_retry);
+                m_phase = Phase::HideWait;
+                m_waitFrames = 0;
+                m_hideFrames = 4;
+                m_skipSameHash = false;
+                requestRedraw();
+                return;
+            }
+            if (res.success) {
+                if (got > 0) {
+                    m_items = std::move(res.items);
+                    m_error.clear();
+                    m_retry = 0;
+                } else {
+                    m_items.clear();
+                    m_error.clear();
+                }
+            } else {
+                m_items.clear();
+                m_error = res.errorMsg;
+            }
+            m_phase = Phase::Show;
+            m_lastResultTick = svcGetSystemTick();
+            requestRedraw(); // 清字形缓存 + 立即重绘一帧
+            tsl::requestFrameSkip.store(true, std::memory_order_release);
+            return;
+        }
+
+        // Show：静态画面，10fps 重绘节流（与 HUD 相同，保持显示层有帧便于截屏）；
+        // 开启全屏自动刷新时，每隔约 1.5s（错误时 3s）短暂透明几帧截一张游戏画面，
+        // 画面变化才重新请求模型，旧译文会在请求期间继续保留显示。
+        tsl::requestFrameSkip.store(true, std::memory_order_release);
+        if (g_config.fullscreenAutoRefresh && m_lastResultTick != 0) {
+            const u64 elapsedMs = armTicksToNs(svcGetSystemTick() - m_lastResultTick) / 1000000ULL;
+            const u64 intervalMs = m_error.empty() ? 1500ULL : 3000ULL;
+            if (elapsedMs >= intervalMs) {
+                m_phase = Phase::HideWait;
+                m_waitFrames = 0;
+                m_hideFrames = 4;
+                m_retry = 0;
+                m_skipSameHash = m_error.empty();
+                m_error.clear();
+                m_pendingJpeg.clear();
+                requestRedraw();
+            }
+        }
+    }
+
+    bool handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        if (keysDown & HidNpadButton_B) {
+            diagLog("fullscreen exit by B");
+            tsl::Overlay::get()->close();
+            return true;
+        }
+        if (keysDown & HidNpadButton_A) {
+            if (m_phase == Phase::Show) startRetranslate("A");
+            return true;
+        }
+        // 按 [-] 不退出到菜单，而是直接切换到局部翻译（复用已有识别区域/显示区域的自动翻译 HUD）
+        if (keysDown & HidNpadButton_Minus) {
+            diagLog("fullscreen switch to local/hud by Minus");
+            g_autoMode = true;
+            resetTranslationState();
+            g_translating = false;
+            relaunchSelf("--hud");
+            return true;
+        }
+        return true; // 全屏层持有输入焦点，吞掉其它按键避免游戏误操作
+    }
+};
 
 // 常驻 HUD（--hud 模式）的顶部译文条：覆盖全屏 1280x720 透明画布，游戏仍在底下运行并接收输入。
 class AutoTranslationElement : public tsl::elm::Element {
@@ -1966,7 +2487,8 @@ public:
         // Menünün tamamen ekrandan kaymasını beklemek için 40 kare (~0.6 sn) bekle
         if (m_frames == 40) {
             // Ekran tam temizken çekim yap
-            auto shot = ScreenshotCapture::capture(65);
+            // 主循环此刻已持有显示层锁，capture 内部不能再锁一次
+            auto shot = ScreenshotCapture::capture(65, true);
             // 局部识别开启时，只裁剪指定区域再发给 OCR（提速 + 聚焦对话框）；未开启时用整图
             if (g_config.ocrRegion.enabled) {
                 shot.regionCrop(g_config.ocrRegion.x, g_config.ocrRegion.y,
@@ -2014,24 +2536,33 @@ static void beginAutoTranslation() {
     relaunchSelf("--hud");
 }
 
+// 启动全屏翻译：重新拉起本 overlay 进入 --fullscreen 模式（整屏视觉模型翻译 + 原位覆盖显示）。
+static void beginFullscreenTranslation() {
+    g_autoMode = false;
+    resetTranslationState();
+    g_translating = false;
+    relaunchSelf("--fullscreen");
+}
+
 class TranslateGui : public tsl::Gui {
 public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame(
             "TranslateNX",
-            "by SertAy - 1.5.9");
+            "by SertAy - 1.6.0");
 
         auto* list = new tsl::elm::List();
 
-        auto* translateBtn = new tsl::elm::ListItem(L("Çeviriye Başla", "Start Translating", "开始翻译"));
-        translateBtn->setClickListener([](u64 keys) -> bool {
+        auto* fullscreenBtn = new tsl::elm::ListItem(
+            L("Tam Ekran Çeviri (görme modeli)", "Full-screen Translation (vision)", "全屏翻译（视觉模型）"));
+        fullscreenBtn->setClickListener([](u64 keys) -> bool {
             if (keys & HidNpadButton_A) {
-                beginManualTranslation();
+                beginFullscreenTranslation();
                 return true;
             }
             return false;
         });
-        list->addItem(translateBtn);
+        list->addItem(fullscreenBtn);
 
         auto* autoTranslateBtn = new tsl::elm::ListItem(
             L("Otomatik Çeviri (oynarken)", "Auto Translation (while playing)", "自动翻译（边玩边翻译）"));
@@ -2419,6 +2950,33 @@ public:
     }
 };
 
+// ─── 全屏翻译模式（--fullscreen）：整屏截图交给视觉模型，浅黑遮罩 + 译文按原位绘制 ───
+class FullscreenOverlay : public tsl::Overlay {
+public:
+    void initServices() override {
+        diagHeap("fullscreen initServices(before)");
+        HttpClient::init();
+        g_config = ConfigManager::load();
+        diagHeap("fullscreen initServices(after)");
+    }
+
+    void exitServices() override {
+        HttpClient::cleanup();
+        diagLog("fullscreen exitServices done");
+    }
+
+    std::unique_ptr<tsl::Gui> loadInitialGui() override {
+        diagHeap("fullscreen loadInitialGui");
+        g_config = ConfigManager::load();
+        ult::useHapticFeedback = false;
+        tsl::overrideBackButton = true; // B 由 FullscreenGui 自己处理（关闭 overlay）
+        tsl::disableHiding = true;
+        ult::useSwipeToOpen = false;
+        ult::useLaunchCombos = false;
+        return initially<FullscreenGui>();
+    }
+};
+
 // ─── 选区编辑模式（--region）：1280x720 全屏透明层，直接盖在游戏画面上框选 ───
 class RegionEditorOverlay : public tsl::Overlay {
 public:
@@ -2441,12 +2999,13 @@ int main(int argc, char **argv) {
     g_diagStartTick = svcGetSystemTick();
     g_selfOverlayPath = resolveSelfOverlayPath(argc, argv);
 
-    bool hudMode = false, regionMode = false, displayRegionMode = false;
+    bool hudMode = false, regionMode = false, displayRegionMode = false, fullscreenMode = false;
     for (int i = 0; i < argc; i++) {
         if (!argv[i]) continue;
         if (strcmp(argv[i], "--hud") == 0) hudMode = true;
         else if (strcmp(argv[i], "--region") == 0) regionMode = true;
         else if (strcmp(argv[i], "--displayregion") == 0) displayRegionMode = true;
+        else if (strcmp(argv[i], "--fullscreen") == 0) fullscreenMode = true;
     }
 
     // 启动诊断：追加写 diag 文件（超过 512KB 轮转为 .old），保留上一次崩溃前的最后日志便于定位
@@ -2462,8 +3021,8 @@ int main(int argc, char **argv) {
             }
         }
         if (FILE* df = fopen(kDiagPath, "a")) {
-            fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d display=%d self=%s\n",
-                    argc, (int)hudMode, (int)regionMode, (int)displayRegionMode, g_selfOverlayPath.c_str());
+            fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d display=%d fs=%d self=%s\n",
+                    argc, (int)hudMode, (int)regionMode, (int)displayRegionMode, (int)fullscreenMode, g_selfOverlayPath.c_str());
             for (int i = 0; i < argc && i < 12; i++) {
                 fprintf(df, "argv[%d]=%s\n", i, argv[i] ? argv[i] : "(null)");
             }
@@ -2472,13 +3031,18 @@ int main(int argc, char **argv) {
     }
     diagLog("main entered");
 
-    if (hudMode || regionMode || displayRegionMode) {
+    if (hudMode || regionMode || displayRegionMode || fullscreenMode) {
         // 全屏透明画布：顶部译文条 / 选区框覆盖整个 1280x720 游戏画面（默认画布只有 448x720 侧栏）
         ult::DefaultFramebufferWidth = 1280;
         ult::DefaultFramebufferHeight = 720;
         // 关掉 libtesla 内置的「按 B = 返回/关闭 overlay」逻辑（tesla.hpp 中 overrideBackButton 分支）：
         // HUD 模式里 B 交给游戏，区域编辑模式里 B 只由 RegionEditorGui 自己处理。
         tsl::overrideBackButton = true;
+        if (fullscreenMode) {
+            const int fsRc = tsl::loop<FullscreenOverlay>(argc, argv);
+            diagLog("FULLSCREEN loop returned rc=%d", fsRc);
+            return fsRc;
+        }
         if (regionMode || displayRegionMode) {
             g_editDisplayRegion = displayRegionMode;
             return tsl::loop<RegionEditorOverlay>(argc, argv);
