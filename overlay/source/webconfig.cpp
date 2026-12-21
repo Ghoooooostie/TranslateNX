@@ -113,6 +113,8 @@ std::string configToJson() {
     cJSON_AddBoolToObject(o, "hud_text_shadow", c.hudTextShadow);
     cJSON_AddNumberToObject(o, "hud_empty_grace_ms", c.hudEmptyGraceMs);
     cJSON_AddNumberToObject(o, "hud_exit_combo", (double)c.hudExitCombo);
+    cJSON_AddNumberToObject(o, "hud_switch_combo", (double)c.hudSwitchCombo);
+    cJSON_AddNumberToObject(o, "fullscreen_switch_combo", (double)c.fullscreenSwitchCombo);
 
     char* p = cJSON_PrintUnformatted(o);
     std::string out = p ? p : "{}";
@@ -228,6 +230,12 @@ bool applyConfigJson(const std::string& body, std::string& err) {
         cJSON* v = cJSON_GetObjectItem(root, "hud_exit_combo");
         if (cJSON_IsNumber(v) && v->valuedouble > 0) c.hudExitCombo = (u64)v->valuedouble & 0xFFFFULL;
     }
+    {
+        cJSON* v = cJSON_GetObjectItem(root, "hud_switch_combo");
+        if (cJSON_IsNumber(v) && v->valuedouble > 0) c.hudSwitchCombo = (u64)v->valuedouble & 0xFFFFULL;
+        v = cJSON_GetObjectItem(root, "fullscreen_switch_combo");
+        if (cJSON_IsNumber(v) && v->valuedouble > 0) c.fullscreenSwitchCombo = (u64)v->valuedouble & 0xFFFFULL;
+    }
 
     ConfigManager::save(c);
     cJSON_Delete(root);
@@ -337,6 +345,10 @@ button{border:0;border-radius:9px;padding:11px 16px;font-size:15px;font-weight:6
 <label class="check"><input class="comboKey" data-bit="4096" type="checkbox">Left</label>
 <label class="check"><input class="comboKey" data-bit="16384" type="checkbox">Right</label>
 </div>
+<label>自动翻译 → 全屏翻译 组合键（局部切全局）</label>
+<div class="keys" id="keysHudSwitch"></div>
+<label>全屏翻译 → 自动翻译 组合键（全局切局部）</label>
+<div class="keys" id="keysFsSwitch"></div>
 
 <h2>识别区域（局部 OCR，归一化 0-1）</h2>
 <label class="check"><input id="ocr_region_enabled" type="checkbox">启用局部识别区域</label>
@@ -385,6 +397,12 @@ $('btnSave').addEventListener('click',saveCfg);
 function comboBoxes(){return document.querySelectorAll('.comboKey');}
 function setCombo(mask){comboBoxes().forEach(e=>{const b=parseInt(e.dataset.bit,10);e.checked=!!(mask&b);});}
 function getCombo(){let m=0;comboBoxes().forEach(e=>{if(e.checked)m|=parseInt(e.dataset.bit,10);});return m;}
+const SW_KEYS=[[2048,'-'],[1024,'+'],[256,'ZL'],[512,'ZR'],[64,'L'],[128,'R'],[1,'A'],[2,'B'],[4,'X'],[8,'Y'],[16,'L3'],[32,'R3'],[8192,'Up'],[32768,'Down'],[4096,'Left'],[16384,'Right']];
+function buildSwitchKeys(){[['keysHudSwitch','comboHudSwitch'],['keysFsSwitch','comboFsSwitch']].forEach(p=>{const box=$(p[0]);if(!box)return;SW_KEYS.forEach(kv=>{const l=document.createElement('label');l.className='check';const i=document.createElement('input');i.type='checkbox';i.className=p[1];i.dataset.bit=String(kv[0]);l.appendChild(i);l.appendChild(document.createTextNode(kv[1]));box.appendChild(l);});});}
+function switchBoxes(cls){return document.querySelectorAll('.'+cls);}
+function setSwitchCombo(cls,mask){switchBoxes(cls).forEach(e=>{e.checked=!!(mask&parseInt(e.dataset.bit,10));});}
+function getSwitchCombo(cls){let m=0;switchBoxes(cls).forEach(e=>{if(e.checked)m|=parseInt(e.dataset.bit,10);});return m;}
+buildSwitchKeys();
 async function loadCfg(showMsg){
   try{
     const r=await fetch('api/config',{cache:'no-store'});
@@ -398,6 +416,8 @@ async function loadCfg(showMsg){
     $('fullscreen_api_source').value=d.fullscreen_api_source||'custom';
     for(const id of boolIds){$(id).checked=!!d[id];}
     setCombo(Number(d.hud_exit_combo||0));
+    setSwitchCombo('comboHudSwitch',Number(d.hud_switch_combo||0));
+    setSwitchCombo('comboFsSwitch',Number(d.fullscreen_switch_combo||0));
     syncPreset();
     if(showMsg)status('已读取 Switch 当前配置','ok');
   }catch(e){status('读取失败：'+e.message,'err');}
@@ -416,7 +436,12 @@ async function saveCfg(){
     for(const id of boolIds){body[id]=$(id).checked;}
     const mask=getCombo();
     if(!mask){status('退出组合键至少选择一个按键','err');return;}
+    const maskHud=getSwitchCombo('comboHudSwitch');
+    const maskFs=getSwitchCombo('comboFsSwitch');
+    if(!maskHud||!maskFs){status('切换组合键至少选择一个按键','err');return;}
     body.hud_exit_combo=mask;
+    body.hud_switch_combo=maskHud;
+    body.fullscreen_switch_combo=maskFs;
     status('正在保存…');
     const r=await fetch('api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const d=await r.json();

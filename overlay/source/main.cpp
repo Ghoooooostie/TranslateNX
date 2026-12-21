@@ -956,7 +956,7 @@ static std::string comboName(u64 mask) {
 
 class SettingsGui;
 class ComboCaptureGui;
-static void openComboCaptureGui();
+static void openComboCaptureGui(int target);
 
 // 组合键录制页：同时按住想要的按键，全部松开后保存；单按 B 取消
 class ComboCaptureGui : public tsl::Gui {
@@ -964,16 +964,20 @@ class ComboCaptureGui : public tsl::Gui {
     bool m_armed = false;
     bool m_holding = false;
     bool m_oldOverride = false;
+    int  m_target = 0;   // 0=exit combo, 1=HUD->fullscreen, 2=fullscreen->HUD
     tsl::elm::ListItem* m_item = nullptr;
 public:
-    ComboCaptureGui() {
+    explicit ComboCaptureGui(int target = 0) : m_target(target) {
         m_oldOverride = tsl::overrideBackButton;
         tsl::overrideBackButton = true; // B 也可能是组合键的一部分，先不让 libtesla 自动返回
     }
     ~ComboCaptureGui() { tsl::overrideBackButton = m_oldOverride; }
 
     tsl::elm::Element* createUI() override {
-        auto* frame = new tsl::elm::OverlayFrame("TranslateNX", L("Çıkış Kombinasyonu", "Exit Combo", "退出组合键"));
+        std::string title = (m_target == 1) ? L("Otomatik -> Tam Ekran", "Auto -> Fullscreen", "自动翻译 → 全屏翻译 组合键")
+                          : (m_target == 2) ? L("Tam Ekran -> Otomatik", "Fullscreen -> Auto", "全屏翻译 → 自动翻译 组合键")
+                                            : L("Çıkış Kombinasyonu", "Exit Combo", "退出组合键");
+        auto* frame = new tsl::elm::OverlayFrame("TranslateNX", title);
         auto* list = new tsl::elm::List();
         m_item = new tsl::elm::ListItem(L("Yeni kombinasyon", "New combo", "按下想用的组合键"));
         m_item->setValue(comboName(m_acc));
@@ -1007,9 +1011,17 @@ public:
             m_holding = false;
             if (m_acc == HidNpadButton_B) { tsl::goBack(); return true; }
             if (m_acc != 0) {
-                g_config.hudExitCombo = m_acc;
+                if (m_target == 1) {
+                    g_config.hudSwitchCombo = m_acc;
+                    diagLog("hud switch combo set=%s mask=0x%llx", comboName(m_acc).c_str(), (unsigned long long)m_acc);
+                } else if (m_target == 2) {
+                    g_config.fullscreenSwitchCombo = m_acc;
+                    diagLog("fullscreen switch combo set=%s mask=0x%llx", comboName(m_acc).c_str(), (unsigned long long)m_acc);
+                } else {
+                    g_config.hudExitCombo = m_acc;
+                    diagLog("hud exit combo set=%s mask=0x%llx", comboName(m_acc).c_str(), (unsigned long long)m_acc);
+                }
                 ConfigManager::save(g_config);
-                diagLog("hud exit combo set=%s mask=0x%llx", comboName(m_acc).c_str(), (unsigned long long)m_acc);
             }
             // 必须 goBack（弹栈）而不是再 push 一个 SettingsGui：否则本页留在栈里，overrideBackButton
             // 一直是 true，回到设置页后 B 键就彻底失灵了。
@@ -1027,6 +1039,8 @@ class SettingsGui : public tsl::Gui {
     tsl::elm::ListItem* m_dstItem = nullptr;
     tsl::elm::ListItem* m_uiLangItem = nullptr;
     tsl::elm::ListItem* m_exitComboItem = nullptr;
+    tsl::elm::ListItem* m_hudSwitchItem = nullptr;
+    tsl::elm::ListItem* m_fsSwitchItem = nullptr;
     tsl::elm::ListItem* m_localModelItem = nullptr;
     tsl::elm::ListItem* m_fullscreenModelItem = nullptr;
 
@@ -1035,6 +1049,8 @@ class SettingsGui : public tsl::Gui {
         if (m_dstItem) m_dstItem->setValue(getLanguageName(g_config.dstLang));
         if (m_uiLangItem) m_uiLangItem->setValue(getLanguageName(g_config.uiLang));
         if (m_exitComboItem) m_exitComboItem->setValue(comboName(g_config.hudExitCombo));
+        if (m_hudSwitchItem) m_hudSwitchItem->setValue(comboName(g_config.hudSwitchCombo));
+        if (m_fsSwitchItem) m_fsSwitchItem->setValue(comboName(g_config.fullscreenSwitchCombo));
         if (m_localModelItem) {
             if (g_config.ocrApi == OcrApi::MoeTranslate) {
                 m_localModelItem->setValue(L("MoeTranslate 手机", "MoeTranslate Phone", "MoeTranslate 手机"));
@@ -1265,12 +1281,36 @@ public:
         m_exitComboItem->setValue(comboName(g_config.hudExitCombo));
         m_exitComboItem->setClickListener([](u64 keys) -> bool {
             if (keys & HidNpadButton_A) {
-                openComboCaptureGui();
+                openComboCaptureGui(0);
                 return true;
             }
             return false;
         });
         list->addItem(m_exitComboItem);
+
+        m_hudSwitchItem = new tsl::elm::ListItem(
+            L("Auto -> Fullscreen Combo", "Auto -> Fullscreen Combo", "自动翻译 → 全屏翻译 组合键"));
+        m_hudSwitchItem->setValue(comboName(g_config.hudSwitchCombo));
+        m_hudSwitchItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                openComboCaptureGui(1);
+                return true;
+            }
+            return false;
+        });
+        list->addItem(m_hudSwitchItem);
+
+        m_fsSwitchItem = new tsl::elm::ListItem(
+            L("Fullscreen -> Auto Combo", "Fullscreen -> Auto Combo", "全屏翻译 → 自动翻译 组合键"));
+        m_fsSwitchItem->setValue(comboName(g_config.fullscreenSwitchCombo));
+        m_fsSwitchItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                openComboCaptureGui(2);
+                return true;
+            }
+            return false;
+        });
+        list->addItem(m_fsSwitchItem);
 
         list->addItem(new tsl::elm::CategoryHeader(L("OCR API ANAHTARLARI", "OCR API KEYS", "OCR API 密钥")));
 
@@ -1569,7 +1609,7 @@ public:
 };
 
 // ComboCaptureGui 在上面已完整定义，SettingsGui 进来只需要这一个入口（返回用 goBack 弹栈）
-static void openComboCaptureGui() { tsl::changeTo<ComboCaptureGui>(); }
+static void openComboCaptureGui(int target) { tsl::changeTo<ComboCaptureGui>(target); }
 
 class HelpGui : public tsl::Gui {
 public:
@@ -2017,7 +2057,10 @@ private:
         }
 
         // 底部操作提示条
-        drawBottomBar(r, L("[A] Tekrar çevir    [B] Tam ekrandan çık    [-] Otomatik çeviri", "[A] Retranslate    [B] Exit full-screen    [-] Auto (region) translation", "[A] 重新翻译    [B] 退出全屏翻译    [-] 切到局部翻译"));
+        const std::string swName = comboName(g_config.fullscreenSwitchCombo & kExitComboMask);
+        drawBottomBar(r, L("[A] Tekrar çevir    [B] Tam ekrandan çık    [" + swName + "] Otomatik çeviri",
+                           "[A] Retranslate    [B] Exit full-screen    [" + swName + "] Auto (region) translation",
+                           "[A] 重新翻译    [B] 退出全屏翻译    [" + swName + "] 切到局部翻译"));
     }
 
 public:
@@ -2171,7 +2214,7 @@ public:
         }
     }
 
-    bool handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
         if (keysDown & HidNpadButton_B) {
             diagLog("fullscreen exit by B");
             tsl::Overlay::get()->close();
@@ -2181,9 +2224,10 @@ public:
             if (m_phase == Phase::Show) startRetranslate("A");
             return true;
         }
-        // 按 [-] 不退出到菜单，而是直接切换到局部翻译（复用已有识别区域/显示区域的自动翻译 HUD）
-        if (keysDown & HidNpadButton_Minus) {
-            diagLog("fullscreen switch to local/hud by Minus");
+        // 按配置的组合键（默认 [-]）直接切换到局部翻译（复用已有识别区域/显示区域的自动翻译 HUD）
+        const u64 fsSwitch = g_config.fullscreenSwitchCombo & kExitComboMask;
+        if (fsSwitch != 0 && (keysHeld & fsSwitch) == fsSwitch && (keysDown & fsSwitch) != 0) {
+            diagLog("fullscreen switch to local/hud combo=0x%llx (%s)", (unsigned long long)fsSwitch, comboName(fsSwitch).c_str());
             g_autoMode = true;
             resetTranslationState();
             g_translating = false;
@@ -2585,6 +2629,16 @@ public:
             g_translating = false;
             tsl::requestFrameSkip.store(false, std::memory_order_release);
             tsl::Overlay::get()->close();
+            return true;
+        }
+        // 切到全局（全屏翻译）组合键（默认 [-]）
+        const u64 switchCombo = g_config.hudSwitchCombo & kExitComboMask;
+        if (switchCombo != 0 && (keysHeld & switchCombo) == switchCombo && (keysDown & switchCombo) != 0) {
+            diagLog("HUD switch to fullscreen combo=0x%llx (%s)", (unsigned long long)switchCombo, comboName(switchCombo).c_str());
+            g_autoMode = false;
+            g_translating = false;
+            tsl::requestFrameSkip.store(false, std::memory_order_release);
+            relaunchSelf("--fullscreen");
             return true;
         }
         // libtesla 的通用返回逻辑会把 B 当成“后退”关闭 overlay，这里拦下来把按键让回游戏

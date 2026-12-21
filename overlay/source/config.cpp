@@ -168,6 +168,16 @@ Config load() {
         unsigned long long v = strtoull(hec.c_str(), nullptr, 0);
         if (v != 0) cfg.hudExitCombo = (u64)v;
     }
+    std::string hsw = iniGet(CONFIG_PATH, "hud_switch_combo");
+    if (!hsw.empty()) {
+        unsigned long long v = strtoull(hsw.c_str(), nullptr, 0);
+        if (v != 0) cfg.hudSwitchCombo = (u64)v;
+    }
+    std::string fsw = iniGet(CONFIG_PATH, "fullscreen_switch_combo");
+    if (!fsw.empty()) {
+        unsigned long long v = strtoull(fsw.c_str(), nullptr, 0);
+        if (v != 0) cfg.fullscreenSwitchCombo = (u64)v;
+    }
 
     if (cfg.srcLang.empty()) cfg.srcLang = "en";
     if (cfg.dstLang.empty()) cfg.dstLang = "tr";
@@ -271,7 +281,8 @@ void save(const Config& cfg) {
                 if (lkey == "display_x" || lkey == "display_y" || lkey == "display_w" ||
                     lkey == "display_h" || lkey == "display_enabled") { continue; }
                 if (lkey == "hud_font_size" || lkey == "hud_bar_bg" || lkey == "hud_text_shadow" ||
-                    lkey == "hud_empty_grace_ms" || lkey == "hud_exit_combo") { continue; }
+                    lkey == "hud_empty_grace_ms" || lkey == "hud_exit_combo" ||
+                    lkey == "hud_switch_combo" || lkey == "fullscreen_switch_combo") { continue; }
             }
             lines.push_back(s);
         }
@@ -324,6 +335,8 @@ void save(const Config& cfg) {
         lines.push_back(std::string("hud_text_shadow=") + (cfg.hudTextShadow ? "1" : "0") + "\n");
         lines.push_back("hud_empty_grace_ms=" + std::to_string(cfg.hudEmptyGraceMs) + "\n");
         lines.push_back("hud_exit_combo=" + std::to_string((unsigned long long)cfg.hudExitCombo) + "\n");
+        lines.push_back("hud_switch_combo=" + std::to_string((unsigned long long)cfg.hudSwitchCombo) + "\n");
+        lines.push_back("fullscreen_switch_combo=" + std::to_string((unsigned long long)cfg.fullscreenSwitchCombo) + "\n");
         // 全屏翻译 API：总是用当前内存值重写（允许设置页清空/修改后立即持久化）
         lines.push_back("fullscreen_api_key=" + cfg.fullscreenApiKey + "\n");
         lines.push_back("fullscreen_base_url=" + cfg.fullscreenBaseUrl + "\n");

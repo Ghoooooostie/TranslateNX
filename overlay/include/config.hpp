@@ -110,6 +110,10 @@ struct Config {
     // 退出自动翻译（HUD）的组合键位掩码（HidNpadButton 位或）。
     // 在设置页「退出组合键」里按 A 进入录制后按键修改；默认 [-] + L + R。
     u64           hudExitCombo = HidNpadButton_Minus | HidNpadButton_L | HidNpadButton_R;
+
+    // Auto(HUD) <-> Fullscreen switch combos (configurable in settings / web page)
+    u64           hudSwitchCombo = HidNpadButton_Minus;
+    u64           fullscreenSwitchCombo = HidNpadButton_Minus;
 };
 
 // SD:/config/translate/config.ini
