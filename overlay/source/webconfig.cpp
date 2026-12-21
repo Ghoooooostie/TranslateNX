@@ -96,10 +96,6 @@ std::string configToJson() {
     cJSON_AddNumberToObject(o, "fullscreen_dim", c.fullscreenDim);
     cJSON_AddBoolToObject(o, "fullscreen_disable_thinking", c.fullscreenDisableThinking);
     cJSON_AddBoolToObject(o, "fullscreen_auto_refresh", c.fullscreenAutoRefresh);
-    cJSON_AddBoolToObject(o, "fullscreen_ocr_mode", c.fullscreenOcrMode);
-    cJSON_AddBoolToObject(o, "pretranslate_enabled", c.pretranslateEnabled);
-    cJSON_AddStringToObject(o, "pretranslate_path", c.pretranslatePath.c_str());
-    cJSON_AddNumberToObject(o, "pretranslate_threshold", c.pretranslateThreshold);
     cJSON_AddStringToObject(o, "fullscreen_api_source",
                             c.fullscreenApiSource == FullscreenApiSource::OpenAiVision ? "openai_vision" : "custom");
     cJSON_AddNumberToObject(o, "ocr_region_x", c.ocrRegion.x);
@@ -190,12 +186,6 @@ bool applyConfigJson(const std::string& body, std::string& err) {
     if (c.fullscreenDim > 12) c.fullscreenDim = 12;
     getBool("fullscreen_disable_thinking", c.fullscreenDisableThinking);
     getBool("fullscreen_auto_refresh", c.fullscreenAutoRefresh);
-    getBool("fullscreen_ocr_mode", c.fullscreenOcrMode);
-    getBool("pretranslate_enabled", c.pretranslateEnabled);
-    getStr("pretranslate_path", c.pretranslatePath);
-    getInt("pretranslate_threshold", c.pretranslateThreshold);
-    if (c.pretranslateThreshold < 0) c.pretranslateThreshold = 0;
-    if (c.pretranslateThreshold > 100) c.pretranslateThreshold = 100;
 
     auto getNum = [&](const char* k, void* dst, bool isFloat) {
         cJSON* v = cJSON_GetObjectItem(root, k);
@@ -297,10 +287,6 @@ button{border:0;border-radius:9px;padding:11px 16px;font-size:15px;font-weight:6
 </div>
 <label class="check"><input id="fullscreen_auto_refresh" type="checkbox">全屏自动刷新（画面变化自动重译）</label>
 <label class="check"><input id="fullscreen_disable_thinking" type="checkbox">关闭模型思考（WorkBuddy 本地接口提速）</label>
-<label class="check"><input id="fullscreen_ocr_mode" type="checkbox">全屏翻译：OCR 分块 + 预翻译 + 文本翻译</label>
-<label class="check"><input id="pretranslate_enabled" type="checkbox">启用内置预翻译（先查本地译文库）</label>
-<label>预翻译译文库路径（文件或目录）</label><input id="pretranslate_path" placeholder="sdmc:/switch/TranslateNX/pretranslate">
-<label>预翻译模糊匹配阈值 0-100（100=仅精确）</label><input id="pretranslate_threshold" type="number" min="0" max="100" step="1">
 
 <h2>语言</h2>
 <div class="row">
@@ -380,10 +366,10 @@ button{border:0;border-radius:9px;padding:11px 16px;font-size:15px;font-weight:6
 </div>
 <script>
 const $=id=>document.getElementById(id);
-const strIds=['src_lang','dst_lang','ui_lang','moe_ocr_base_url','openai_vision_base_url','openai_model','openai_trans_base_url','openai_trans_model','fullscreen_base_url','fullscreen_model','pretranslate_path'];
+const strIds=['src_lang','dst_lang','ui_lang','moe_ocr_base_url','openai_vision_base_url','openai_model','openai_trans_base_url','openai_trans_model','fullscreen_base_url','fullscreen_model'];
 const secIds=['openai_vision_api_key','openai_trans_api_key','fullscreen_api_key','ocr_api_key','vision_api_key','deepl_api_key','google_trans_api_key'];
-const numIds=['fullscreen_dim','hud_font_size','ocr_region_x','ocr_region_y','ocr_region_w','ocr_region_h','display_region_x','display_region_y','display_region_w','display_region_h','pretranslate_threshold'];
-const boolIds=['fullscreen_auto_refresh','fullscreen_disable_thinking','fullscreen_ocr_mode','pretranslate_enabled','hud_bar_bg','hud_text_shadow','ocr_region_enabled','display_region_enabled'];
+const numIds=['fullscreen_dim','hud_font_size','ocr_region_x','ocr_region_y','ocr_region_w','ocr_region_h','display_region_x','display_region_y','display_region_w','display_region_h'];
+const boolIds=['fullscreen_auto_refresh','fullscreen_disable_thinking','hud_bar_bg','hud_text_shadow','ocr_region_enabled','display_region_enabled'];
 function status(t,cls){const e=$('status');e.textContent=t;e.className=cls||'';}
 function syncPreset(){const o=$('ocr_api').value,t=$('translate_api').value;let p='other';if(o==='moe')p='moe';else if(o==='openai'&&t==='openai')p='openai';$('local_model').value=p;}
 $('local_model').addEventListener('change',()=>{const v=$('local_model').value;if(v==='moe'){$('ocr_api').value='moe';}else if(v==='openai'){$('ocr_api').value='openai';$('translate_api').value='openai';}});

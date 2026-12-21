@@ -89,12 +89,6 @@ struct Config {
     bool          fullscreenDisableThinking = true; // 关闭模型深度思考（WorkBuddy 本地网关支持，可显著提速）
     bool          fullscreenAutoRefresh = true; // 全屏模式自动监测画面变化并重新翻译
     FullscreenApiSource fullscreenApiSource = FullscreenApiSource::Custom; // 全局翻译选 OpenAI 视觉模型还是其他接口
-    bool          fullscreenOcrMode = true; // 全屏走 OCR 分块 + 预翻译 + 文本翻译（关掉则视觉模型整图直译）
-
-    // 内置预翻译（本地译文库，流式扫描不占内存）：OCR 原文先查库，命中直接用库译文
-    bool          pretranslateEnabled = true;
-    std::string   pretranslatePath = "sdmc:/switch/TranslateNX/pretranslate"; // 文件或目录（.json/.tsv）
-    int           pretranslateThreshold = 70; // 模糊匹配最低相似度 0..100（100=仅精确）
     
     std::string   deeplApiKey;              // DeepL
     std::string   googleTransApiKey;        // Google Cloud Translate
