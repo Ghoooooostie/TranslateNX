@@ -65,7 +65,8 @@ void cleanup() {
 HttpResponse post(const std::string& url,
                   const std::string& body,
                   const std::vector<std::string>& headers,
-                  long timeoutSec) {
+                  long timeoutSec,
+                  int retries) {
     HttpResponse resp;
     CURL* curl = curl_easy_init();
     if (!curl) return resp;
@@ -77,12 +78,12 @@ HttpResponse post(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body.size());
 
     CURLcode res;
-    int retries = 2;
-    while (retries >= 0) {
+    int retriesLeft = retries;
+    while (retriesLeft >= 0) {
         res = curl_easy_perform(curl);
         if (res == CURLE_OK) break;
-        if (retries > 0) svcSleepThread(500000000ull);
-        retries--;
+        if (retriesLeft > 0) svcSleepThread(500000000ull);
+        retriesLeft--;
     }
 
     if (res == CURLE_OK) {

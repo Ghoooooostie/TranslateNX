@@ -21,7 +21,8 @@ namespace HttpClient {
     HttpResponse post(const std::string& url,
                       const std::string& body,
                       const std::vector<std::string>& headers = {},
-                      long timeoutSec = 45L);
+                      long timeoutSec = 45L,
+                      int retries = 2);
 
     // 裸二进制 POST（手机 OCR API 使用）
     HttpResponse postBinary(const std::string& url,

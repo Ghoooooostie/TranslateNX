@@ -109,6 +109,16 @@ Config load() {
     cfg.fullscreenApiSource = (fsrc == "openai_vision") ? FullscreenApiSource::OpenAiVision : FullscreenApiSource::Custom;
     std::string fautoref = iniGet(CONFIG_PATH, "fullscreen_auto_refresh");
     if (!fautoref.empty()) cfg.fullscreenAutoRefresh = (atoi(fautoref.c_str()) != 0);
+    std::string focrm = iniGet(CONFIG_PATH, "fullscreen_ocr_mode");
+    if (!focrm.empty()) cfg.fullscreenOcrMode = (atoi(focrm.c_str()) != 0);
+    std::string pten = iniGet(CONFIG_PATH, "pretranslate_enabled");
+    if (!pten.empty()) cfg.pretranslateEnabled = (atoi(pten.c_str()) != 0);
+    std::string ptpath = iniGet(CONFIG_PATH, "pretranslate_path");
+    if (!ptpath.empty()) cfg.pretranslatePath = ptpath;
+    std::string ptthr = iniGet(CONFIG_PATH, "pretranslate_threshold");
+    if (!ptthr.empty()) cfg.pretranslateThreshold = atoi(ptthr.c_str());
+    if (cfg.pretranslateThreshold < 0) cfg.pretranslateThreshold = 0;
+    if (cfg.pretranslateThreshold > 100) cfg.pretranslateThreshold = 100;
 
     // 兼容旧配置：旧的 openai_api_key / openai_base_url 作为视觉与翻译的共用 fallback
     std::string legacyKey = iniGet(CONFIG_PATH, "openai_api_key");
@@ -256,7 +266,9 @@ void save(const Config& cfg) {
                 if (lkey == "fullscreen_api_key" || lkey == "fullscreen_base_url" ||
                     lkey == "fullscreen_model" || lkey == "fullscreen_dim" ||
                     lkey == "fullscreen_disable_thinking" || lkey == "fullscreen_api_source" ||
-                    lkey == "fullscreen_auto_refresh") { continue; }
+                    lkey == "fullscreen_auto_refresh" || lkey == "fullscreen_ocr_mode" ||
+                    lkey == "pretranslate_enabled" || lkey == "pretranslate_path" ||
+                    lkey == "pretranslate_threshold") { continue; }
                 if (lkey == "deepl_api_key") { lines.push_back("deepl_api_key=" + cfg.deeplApiKey + "\n"); foundDeeplKey = true; continue; }
                 if (lkey == "google_trans_api_key") { lines.push_back("google_trans_api_key=" + cfg.googleTransApiKey + "\n"); foundGoogleTransKey = true; continue; }
                 if (lkey == "ocr_api_key") { lines.push_back("ocr_api_key=" + cfg.ocrApiKey + "\n"); foundOcrKey = true; continue; }
@@ -333,6 +345,10 @@ void save(const Config& cfg) {
         lines.push_back(std::string("fullscreen_api_source=") +
                         (cfg.fullscreenApiSource == FullscreenApiSource::OpenAiVision ? "openai_vision" : "custom") + "\n");
         lines.push_back(std::string("fullscreen_auto_refresh=") + (cfg.fullscreenAutoRefresh ? "1" : "0") + "\n");
+        lines.push_back(std::string("fullscreen_ocr_mode=") + (cfg.fullscreenOcrMode ? "1" : "0") + "\n");
+        lines.push_back(std::string("pretranslate_enabled=") + (cfg.pretranslateEnabled ? "1" : "0") + "\n");
+        lines.push_back("pretranslate_path=" + cfg.pretranslatePath + "\n");
+        lines.push_back("pretranslate_threshold=" + std::to_string(cfg.pretranslateThreshold) + "\n");
     }
 
     f = fopen(CONFIG_PATH, "w");

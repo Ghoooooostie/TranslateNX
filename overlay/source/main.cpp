@@ -9,6 +9,8 @@
 #include "ocr.hpp"
 #include "translate.hpp"
 #include "fullscreen.hpp"
+#include "webconfig.hpp"
+#include "pretranslate.hpp"
 
 #include <string>
 #include <sstream>
@@ -247,6 +249,41 @@ static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = fals
         filteredWords.push_back(rw);
     }
 
+    // Built-in pre-translation: check local library first; only unmatched lines go to translate API.
+    std::vector<std::string> preLines(filteredWords.size());
+    size_t preHits = 0;
+    if (g_config.pretranslateEnabled && !filteredWords.empty()) {
+        std::vector<std::string> queries;
+        queries.reserve(filteredWords.size());
+        for (const auto& w : filteredWords) queries.push_back(w.text);
+        auto hits = PreTranslate::lookup(queries, g_config.pretranslatePath, g_config.pretranslateThreshold);
+        for (size_t i = 0; i < hits.size() && i < preLines.size(); ++i) {
+            if (!hits[i].translation.empty()) { preLines[i] = hits[i].translation; ++preHits; }
+        }
+    }
+    std::vector<size_t> mapIdx;
+    if (preHits > 0) {
+        linesToTranslate.clear();
+        for (size_t i = 0; i < filteredWords.size(); ++i) {
+            if (preLines[i].empty()) {
+                mapIdx.push_back(i);
+                linesToTranslate.push_back(filteredWords[i].text);
+            }
+        }
+        if (linesToTranslate.empty()) {
+            std::lock_guard<std::mutex> lk(g_resultMutex);
+            if (automaticMode) g_lastAutoSourceText = sourceText;
+            g_originalText = sourceText;
+            g_ocrWords = filteredWords;
+            g_translatedLines = preLines;
+            if (!g_translatedLines.empty()) g_lastNonEmptyTranslationTick = svcGetSystemTick();
+            g_errorText.clear();
+            g_translating = false;
+            diagLog("pretranslate all hit=%zu/%zu path=%.60s", preHits, filteredWords.size(), g_config.pretranslatePath.c_str());
+            return;
+        }
+    }
+
     TranslateResult tr;
     std::string langPair = g_config.srcLang + "|" + g_config.dstLang;
     if (g_config.translateApi == TranslateApi::DeepL) {
@@ -286,13 +323,26 @@ static void doTranslate(std::vector<uint8_t> jpegData, bool automaticMode = fals
     g_ocrWords = filteredWords;
     if (tr.success) {
         if (automaticMode) g_lastAutoSourceText = sourceText;
-        g_translatedLines = tr.translatedLines;
+        if (preHits > 0 && !mapIdx.empty() && mapIdx.size() == tr.translatedLines.size()) {
+            g_translatedLines = preLines;
+            for (size_t k = 0; k < mapIdx.size(); ++k) g_translatedLines[mapIdx[k]] = tr.translatedLines[k];
+        } else {
+            g_translatedLines = tr.translatedLines;
+        }
         if (!g_translatedLines.empty()) g_lastNonEmptyTranslationTick = svcGetSystemTick();
+        g_errorText.clear();
+    } else if (preHits > 0) {
+        // translate API failed, but pre-translate hits are still usable
+        if (automaticMode) g_lastAutoSourceText = sourceText;
+        for (size_t i = 0; i < preLines.size(); ++i) {
+            if (!preLines[i].empty()) g_translatedLines.push_back(preLines[i]);
+        }
         g_errorText.clear();
     } else {
         g_errorText = tr.errorMsg;
     }
     g_translating = false;
+    if (preHits > 0) diagLog("pretranslate hit=%zu/%zu path=%.60s", preHits, filteredWords.size(), g_config.pretranslatePath.c_str());
 }
 
 // ─── 异步翻译工作线程：截屏 + 裁剪 + OCR / HTTP 翻译全部放到后台线程 ──────
@@ -1028,6 +1078,8 @@ class SettingsGui : public tsl::Gui {
     tsl::elm::ListItem* m_exitComboItem = nullptr;
     tsl::elm::ListItem* m_localModelItem = nullptr;
     tsl::elm::ListItem* m_fullscreenModelItem = nullptr;
+    tsl::elm::ListItem* m_ptEnabledItem = nullptr;
+    tsl::elm::ListItem* m_ptOcrModeItem = nullptr;
 
     void update() override {
         if (m_srcItem) m_srcItem->setValue(getLanguageName(g_config.srcLang));
@@ -1048,6 +1100,14 @@ class SettingsGui : public tsl::Gui {
                 m_fullscreenModelItem->setValue(L("OpenAI 视觉模型", "OpenAI Vision", "OpenAI 视觉模型"));
             else
                 m_fullscreenModelItem->setValue(L("其他接口（自定义）", "Other endpoint", "其他接口（自定义）"));
+        }
+        if (m_ptEnabledItem) {
+            m_ptEnabledItem->setValue(g_config.pretranslateEnabled ? L("Açık", "On", "开") : L("Kapalı", "Off", "关"));
+        }
+        if (m_ptOcrModeItem) {
+            m_ptOcrModeItem->setValue(g_config.fullscreenOcrMode
+                ? L("OCR + Ön Çeviri", "OCR + Pretranslate", "OCR分块+预翻译")
+                : L("Görme Modeli", "Vision direct", "视觉模型直译"));
         }
         
         if (m_ocrApiItem) {
@@ -1092,7 +1152,46 @@ public:
         });
         list->addItem(m_fullscreenModelItem);
 
+        m_ptEnabledItem = new tsl::elm::ListItem(L("Ön Çeviri (Yerel Kütüphane)", "Pre-translation (local library)", "内置预翻译（本地译文库）"));
+        m_ptEnabledItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                g_config.pretranslateEnabled = !g_config.pretranslateEnabled;
+                ConfigManager::save(g_config);
+                return true;
+            }
+            return false;
+        });
+        list->addItem(m_ptEnabledItem);
+
+        m_ptOcrModeItem = new tsl::elm::ListItem(L("Tam Ekran Yöntemi", "Fullscreen Method", "全屏翻译方式"));
+        m_ptOcrModeItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                g_config.fullscreenOcrMode = !g_config.fullscreenOcrMode;
+                ConfigManager::save(g_config);
+                return true;
+            }
+            return false;
+        });
+        list->addItem(m_ptOcrModeItem);
+
+        auto* ptPathItem = new tsl::elm::ListItem(L("Ön Çeviri Yolu", "Pre-translate Path", "预翻译库路径"));
+        ptPathItem->setValue(g_config.pretranslatePath.empty() ? "-" : g_config.pretranslatePath);
+        bindEditableTextItem(ptPathItem, &g_config.pretranslatePath, "Pre-translate path", false);
+        list->addItem(ptPathItem);
+
         list->addItem(new tsl::elm::CategoryHeader(L("API AYARLARI", "API SETTINGS", "API 设置")));
+
+        // 网页配置：显示二维码（http://<Switch IP>:8898/<token>/），手机扫码读取/修改/写回 config.ini
+        auto* webCfgItem = new tsl::elm::ListItem(
+            L("Web'den API Ayarları (QR)", "Configure APIs via Web (QR)", "网页配置 API（扫码）"));
+        webCfgItem->setClickListener([](u64 keys) -> bool {
+            if (keys & HidNpadButton_A) {
+                relaunchSelf("--webconfig");
+                return true;
+            }
+            return false;
+        });
+        list->addItem(webCfgItem);
 
         m_ocrApiItem = new tsl::elm::ListItem("OCR API");
         m_ocrApiItem->setClickListener([](u64 keys) -> bool {
@@ -2090,18 +2189,73 @@ public:
             const std::string apiKey  = useOpenAiVision ? g_config.openaiVisionApiKey  : g_config.fullscreenApiKey;
             const std::string baseUrl = useOpenAiVision ? g_config.openaiVisionBaseUrl : g_config.fullscreenBaseUrl;
             const std::string model   = useOpenAiVision ? g_config.openaiModel         : g_config.fullscreenModel;
-            // OpenAI 视觉模型配置可能对接官方/第三方严格接口，不带 WorkBuddy 专用的 thinking 字段；
-            // 只有“其他接口”走 fullscreen_disable_thinking 开关。
-            const bool disableThinking = useOpenAiVision ? false : g_config.fullscreenDisableThinking;
-            diagLog("fullscreen request source=%s model=%s base=%.80s thinking_off=%d",
-                    useOpenAiVision ? "openai_vision" : "custom", model.c_str(), baseUrl.c_str(), (int)disableThinking);
-            auto res = Fullscreen::runOpenAiVisionTranslate(std::move(m_pendingJpeg),
-                                                            apiKey,
-                                                            baseUrl,
-                                                            model,
-                                                            g_config.srcLang,
-                                                            g_config.dstLang,
-                                                            disableThinking);
+            // 两套接口都按 fullscreen_disable_thinking 决定是否附带 WorkBuddy 的 thinking:disabled；
+            // 若“OpenAI 视觉模型”配的是严格官方接口（可能拒绝未知字段），把该开关关掉即可。
+            const bool disableThinking = g_config.fullscreenDisableThinking;
+            diagLog("fullscreen request source=%s model=%s base=%.80s thinking_off=%d ocr_mode=%d",
+                    useOpenAiVision ? "openai_vision" : "custom", model.c_str(), baseUrl.c_str(),
+                    (int)disableThinking, (int)g_config.fullscreenOcrMode);
+            FullscreenResult res;
+            bool ocrDone = false;
+            if (g_config.fullscreenOcrMode) {
+                // OCR blocks + built-in pre-translate lookup + batched text translation
+                auto ocr = Fullscreen::runOpenAiVisionOcr(m_pendingJpeg, apiKey, baseUrl, model,
+                                                          g_config.srcLang, disableThinking);
+                if (ocr.success && !ocr.blocks.empty()) {
+                    const size_t nb = ocr.blocks.size();
+                    std::vector<std::string> sources;
+                    sources.reserve(nb);
+                    for (const auto& b : ocr.blocks) sources.push_back(b.source);
+                    std::vector<PreTranslateHit> hits(nb);
+                    if (g_config.pretranslateEnabled) {
+                        hits = PreTranslate::lookup(sources, g_config.pretranslatePath, g_config.pretranslateThreshold);
+                    }
+                    std::vector<std::string> texts(nb);
+                    size_t preHitCount = 0;
+                    std::vector<size_t> missIdx;
+                    std::vector<std::string> missLines;
+                    for (size_t i = 0; i < nb; ++i) {
+                        if (!hits[i].translation.empty()) { texts[i] = hits[i].translation; ++preHitCount; }
+                        else { missIdx.push_back(i); missLines.push_back(sources[i]); }
+                    }
+                    bool transOk = missLines.empty();
+                    if (!missLines.empty()) {
+                        auto trr = Fullscreen::translateTexts(missLines, apiKey, baseUrl, model,
+                                                              g_config.srcLang, g_config.dstLang, disableThinking);
+                        if (trr.success && trr.translations.size() == missIdx.size()) {
+                            for (size_t k = 0; k < missIdx.size(); ++k) texts[missIdx[k]] = trr.translations[k];
+                            transOk = true;
+                        } else {
+                            diagLog("fullscreen ocr translate fail: %.100s", trr.errorMsg.c_str());
+                        }
+                    }
+                    res.success = true;
+                    res.rawReply = ocr.rawReply;
+                    for (size_t i = 0; i < nb; ++i) {
+                        if (texts[i].empty()) continue;
+                        FullscreenItem it;
+                        it.text = texts[i];
+                        it.x = ocr.blocks[i].x; it.y = ocr.blocks[i].y;
+                        it.w = ocr.blocks[i].w; it.h = ocr.blocks[i].h;
+                        res.items.push_back(std::move(it));
+                    }
+                    diagLog("fullscreen ocr blocks=%zu prehits=%zu trans_ok=%d items=%zu",
+                            nb, preHitCount, (int)transOk, res.items.size());
+                    ocrDone = !res.items.empty();
+                } else {
+                    diagLog("fullscreen ocr failed/empty ok=%d err=%.100s -> fallback direct",
+                            (int)ocr.success, ocr.errorMsg.c_str());
+                }
+            }
+            if (!ocrDone) {
+                res = Fullscreen::runOpenAiVisionTranslate(std::move(m_pendingJpeg),
+                                                                apiKey,
+                                                                baseUrl,
+                                                                model,
+                                                                g_config.srcLang,
+                                                                g_config.dstLang,
+                                                                disableThinking);
+            }
             m_pendingJpeg.clear();
             const size_t got = res.items.size();
             diagLog("fullscreen result ok=%d items=%zu err=%.100s",
@@ -2179,6 +2333,149 @@ public:
             return true;
         }
         return true; // 全屏层持有输入焦点，吞掉其它按键避免游戏误操作
+    }
+};
+
+// ─── 网页配置（--webconfig）：Switch 屏幕显示二维码，手机浏览器读取/修改/写回配置 ───
+class WebConfigGui : public tsl::Gui {
+    size_t m_oldBgAlpha = 0;
+    std::string m_url;
+    std::string m_err;
+    bool m_started = false;
+    bool m_savedMsg = false;
+
+    void requestRedraw() {
+        tsl::requestFrameSkip.store(false, std::memory_order_release);
+    }
+
+    void draw(tsl::gfx::Renderer* r) {
+        r->clearScreen();
+        r->drawRect(0, 0, 1280, 720, tsl::Color(0, 0, 0, 14));
+
+        // 标题
+        r->drawString(L("Telefonla Tarayıp API Ayarları", "Scan with phone to configure APIs", "扫码在手机上配置 API"),
+                      false, 70, 68, 30, tsl::Color(15, 15, 15, 15));
+
+        // 左侧二维码白底框
+        const s32 qx = 70, qy = 110, qbox = 440;
+        r->drawRect(qx, qy, qbox, qbox, tsl::Color(15, 15, 15, 15));
+        const int n = WebConfig::qrSize();
+        if (n > 0) {
+            int scale = qbox / (n + 8);
+            if (scale < 1) scale = 1;
+            const s32 total = n * scale;
+            const s32 ox = qx + (qbox - total) / 2;
+            const s32 oy = qy + (qbox - total) / 2;
+            for (int y = 0; y < n; ++y)
+                for (int x = 0; x < n; ++x)
+                    if (WebConfig::qrModule(x, y))
+                        r->drawRect(ox + x * scale, oy + y * scale, scale, scale, tsl::Color(0, 0, 0, 15));
+        }
+
+        const s32 tx = 560;
+        s32 y = 130;
+        if (!m_started) {
+            const std::string full = L("HATA: ", "ERROR: ", "错误：") + m_err;
+            auto lines = wrapToWidth(r, full, 24, 650);
+            for (size_t i = 0; i < lines.size() && i < 6; ++i) {
+                r->drawString(lines[i], false, tx, y, 24, tsl::Color(15, 6, 6, 15));
+                y += 34;
+            }
+        } else {
+            r->drawString(L("1. 手机连接与 Switch 相同的 Wi-Fi", "1. Connect your phone to the same Wi-Fi as the Switch", "1. 手机连接与 Switch 相同的 Wi-Fi"),
+                          false, tx, y, 22, tsl::Color(15, 15, 15, 15));
+            y += 54;
+            r->drawString(L("2. 扫描左侧二维码，或在浏览器打开：", "2. Scan the QR code, or open in your browser:", "2. 扫描左侧二维码，或在浏览器打开："),
+                          false, tx, y, 20, tsl::Color(13, 13, 13, 15));
+            y += 46;
+            r->drawString(m_url, false, tx, y, 24, tsl::Color(3, 15, 6, 15));
+            y += 66;
+            r->drawString(L("3. 在网页里修改 API Key、接口地址、模型选择，", "3. Edit API keys, base URLs and model choices in the page,", "3. 在网页里修改 API Key、接口地址、模型选择，"),
+                          false, tx, y, 21, tsl::Color(15, 15, 15, 15));
+            y += 34;
+            r->drawString(L("点「保存到 Switch」会直接写入 config.ini。", "then tap \"Save to Switch\" to write config.ini.", "点「保存到 Switch」会直接写入 config.ini。"),
+                          false, tx, y, 21, tsl::Color(15, 15, 15, 15));
+            y += 70;
+            if (m_savedMsg) {
+                r->drawString(L("已保存到 Switch！按 B 退出，重新打开翻译即可生效", "Saved to Switch! Press B to exit, then reopen translation.", "已保存到 Switch！按 B 退出，重新打开翻译即可生效"),
+                              false, tx, y, 22, tsl::Color(3, 15, 5, 15));
+            } else {
+                r->drawString(L("等待手机连接…", "Waiting for phone…", "等待手机连接…"),
+                              false, tx, y, 22, tsl::Color(15, 13, 3, 15));
+            }
+        }
+
+        const std::string hint = L("[B] Çık", "[B] Exit", "[B] 退出");
+        auto hd = r->getTextDimensions(hint, false, 16);
+        const s32 hw = (s32)hd.first + 28;
+        const s32 hx = 1230 - hw;
+        r->drawRect(hx, 720 - 34, hw, 26, tsl::Color(0, 0, 0, 11));
+        r->drawString(hint, false, hx + 14, 720 - 16, 16, tsl::Color(13, 13, 13, 15));
+    }
+
+public:
+    WebConfigGui() {
+        m_oldBgAlpha = tsl::defaultBackgroundAlpha;
+        tsl::defaultBackgroundAlpha = 0;
+        tsl::requestFrameSkip.store(false, std::memory_order_release);
+    }
+    ~WebConfigGui() {
+        WebConfig::stop();
+        tsl::defaultBackgroundAlpha = m_oldBgAlpha;
+        tsl::requestFrameSkip.store(false, std::memory_order_release);
+    }
+
+    tsl::elm::Element* createUI() override {
+        diagHeap("webconfig createUI");
+        m_started = WebConfig::start(m_url);
+        if (!m_started) m_err = WebConfig::lastError();
+        diagLog("webconfig start ok=%d err=%.80s", (int)m_started, m_err.c_str());
+        auto* drawer = new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* r, s32, s32, s32, s32) {
+            this->draw(r);
+        });
+        drawer->setBoundaries(0, 0, 1280, 720);
+        return drawer;
+    }
+
+    void update() override {
+        WebConfig::poll();
+        if (WebConfig::takeSaved()) {
+            g_config = ConfigManager::load();
+            m_savedMsg = true;
+            diagLog("webconfig saved from phone");
+            requestRedraw();
+        }
+        tsl::requestFrameSkip.store(true, std::memory_order_release);
+    }
+
+    bool handleInput(u64 keysDown, u64, const HidTouchState&, HidAnalogStickState, HidAnalogStickState) override {
+        if (keysDown & HidNpadButton_B) {
+            diagLog("webconfig exit by B");
+            tsl::Overlay::get()->close();
+            return true;
+        }
+        return true;
+    }
+};
+
+class WebConfigOverlay : public tsl::Overlay {
+public:
+    void initServices() override {
+        diagHeap("webconfig initServices(before)");
+        diagHeap("webconfig initServices(after)");
+    }
+    void exitServices() override {
+        WebConfig::stop();
+        diagLog("webconfig exitServices done");
+    }
+    std::unique_ptr<tsl::Gui> loadInitialGui() override {
+        g_config = ConfigManager::load();
+        ult::useHapticFeedback = false;
+        tsl::overrideBackButton = true;
+        tsl::disableHiding = true;
+        ult::useSwipeToOpen = false;
+        ult::useLaunchCombos = false;
+        return initially<WebConfigGui>();
     }
 };
 
@@ -2999,13 +3296,14 @@ int main(int argc, char **argv) {
     g_diagStartTick = svcGetSystemTick();
     g_selfOverlayPath = resolveSelfOverlayPath(argc, argv);
 
-    bool hudMode = false, regionMode = false, displayRegionMode = false, fullscreenMode = false;
+    bool hudMode = false, regionMode = false, displayRegionMode = false, fullscreenMode = false, webConfigMode = false;
     for (int i = 0; i < argc; i++) {
         if (!argv[i]) continue;
         if (strcmp(argv[i], "--hud") == 0) hudMode = true;
         else if (strcmp(argv[i], "--region") == 0) regionMode = true;
         else if (strcmp(argv[i], "--displayregion") == 0) displayRegionMode = true;
         else if (strcmp(argv[i], "--fullscreen") == 0) fullscreenMode = true;
+        else if (strcmp(argv[i], "--webconfig") == 0) webConfigMode = true;
     }
 
     // 启动诊断：追加写 diag 文件（超过 512KB 轮转为 .old），保留上一次崩溃前的最后日志便于定位
@@ -3021,8 +3319,8 @@ int main(int argc, char **argv) {
             }
         }
         if (FILE* df = fopen(kDiagPath, "a")) {
-            fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d display=%d fs=%d self=%s\n",
-                    argc, (int)hudMode, (int)regionMode, (int)displayRegionMode, (int)fullscreenMode, g_selfOverlayPath.c_str());
+            fprintf(df, "=== launch ===\nargc=%d hud=%d region=%d display=%d fs=%d web=%d self=%s\n",
+                    argc, (int)hudMode, (int)regionMode, (int)displayRegionMode, (int)fullscreenMode, (int)webConfigMode, g_selfOverlayPath.c_str());
             for (int i = 0; i < argc && i < 12; i++) {
                 fprintf(df, "argv[%d]=%s\n", i, argv[i] ? argv[i] : "(null)");
             }
@@ -3031,13 +3329,18 @@ int main(int argc, char **argv) {
     }
     diagLog("main entered");
 
-    if (hudMode || regionMode || displayRegionMode || fullscreenMode) {
-        // 全屏透明画布：顶部译文条 / 选区框覆盖整个 1280x720 游戏画面（默认画布只有 448x720 侧栏）
+    if (hudMode || regionMode || displayRegionMode || fullscreenMode || webConfigMode) {
+        // 全屏透明画布：顶部译文条 / 选区框 / 配置页覆盖整个 1280x720 游戏画面（默认画布只有 448x720 侧栏）
         ult::DefaultFramebufferWidth = 1280;
         ult::DefaultFramebufferHeight = 720;
         // 关掉 libtesla 内置的「按 B = 返回/关闭 overlay」逻辑（tesla.hpp 中 overrideBackButton 分支）：
         // HUD 模式里 B 交给游戏，区域编辑模式里 B 只由 RegionEditorGui 自己处理。
         tsl::overrideBackButton = true;
+        if (webConfigMode) {
+            const int wcRc = tsl::loop<WebConfigOverlay>(argc, argv);
+            diagLog("WEBCONFIG loop returned rc=%d", wcRc);
+            return wcRc;
+        }
         if (fullscreenMode) {
             const int fsRc = tsl::loop<FullscreenOverlay>(argc, argv);
             diagLog("FULLSCREEN loop returned rc=%d", fsRc);
